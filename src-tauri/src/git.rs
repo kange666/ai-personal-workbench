@@ -449,6 +449,7 @@ pub struct CommitPlanView {
     pub generator: String,
     pub model: String,
     pub generation_warning: String,
+    // 兼容已有清单字段：仅表示未送往 AI 分析，文件仍包含在提交组中。
     pub excluded_files: Vec<String>,
     pub created_at: String,
     pub groups: Vec<CommitPlanGroupView>,
@@ -1925,6 +1926,25 @@ fn fallback_commit_groups(files: &[String], grouping_mode: &str) -> Vec<PlannedC
         .collect()
 }
 
+// 仅跳过这些文件的 AI 分析，不排除用户已暂存的提交内容。
+fn include_unanalyzed_commit_files(
+    groups: &mut Vec<PlannedCommitGroup>,
+    files: &[String],
+    grouping_mode: &str,
+) {
+    if files.is_empty() {
+        return;
+    }
+    if grouping_mode == "single" && !groups.is_empty() {
+        groups[0].files.extend_from_slice(files);
+        groups[0]
+            .commit_message
+            .push_str("\n\n- 更新已暂存的配置、资源或生成文件（未进行 AI 内容分析）");
+    } else {
+        groups.extend(fallback_commit_groups(files, grouping_mode));
+    }
+}
+
 async fn generate_ai_commit_groups(
     path: &str,
     changed_files: &[GitChangedFile],
@@ -2916,9 +2936,6 @@ async fn generate_commit_plan_for_state(
         .iter()
         .cloned()
         .partition(|file| !excluded_commit_path(&file.path));
-    if eligible_changed_files.is_empty() {
-        return Err("当前修改仅包含敏感文件、二进制或生成物，工作台不会自动生成提交。".to_string());
-    }
     let eligible_files = eligible_changed_files
         .iter()
         .map(|file| file.path.replace('\\', "/"))
@@ -2941,7 +2958,14 @@ async fn generate_commit_plan_for_state(
         "低"
     };
     let ai_model = ai::ai_status().model;
-    let (groups, generator, model, generation_warning) = if use_ai.unwrap_or(true) {
+    let (mut groups, generator, model, generation_warning) = if eligible_files.is_empty() {
+        (
+            Vec::new(),
+            "rules".to_string(),
+            String::new(),
+            String::new(),
+        )
+    } else if use_ai.unwrap_or(true) {
         match generate_ai_commit_groups(&path, &eligible_changed_files, grouping_mode).await {
             Ok(groups) => (groups, "deepseek".to_string(), ai_model, String::new()),
             Err(_) => (
@@ -2959,6 +2983,7 @@ async fn generate_commit_plan_for_state(
             String::new(),
         )
     };
+    include_unanalyzed_commit_files(&mut groups, &excluded_files, grouping_mode);
     let now = Utc::now().to_rfc3339();
     let plan_id = uuid::Uuid::new_v4().to_string();
     let summary = format!(
@@ -2969,7 +2994,10 @@ async fn generate_commit_plan_for_state(
         if excluded_files.is_empty() {
             String::new()
         } else {
-            format!("，安全排除 {} 个文件", excluded_files.len())
+            format!(
+                "，{} 个文件仅跳过 AI 内容分析，仍纳入提交；请留意敏感信息",
+                excluded_files.len()
+            )
         }
     );
     let mut connection = state.connect()?;
@@ -6139,9 +6167,6 @@ fn execute_commit_plan_group_for_state(
     if files.is_empty() {
         return Err("提交建议中没有可提交文件。".to_string());
     }
-    if files.iter().any(|file| excluded_commit_path(file)) {
-        return Err("该组包含敏感文件、二进制或生成物，工作台不会自动提交。".to_string());
-    }
     let current_status = git_status_output(&path)?;
     let staged_files = parse_changed_files(&current_status)
         .into_iter()
@@ -6191,6 +6216,102 @@ fn execute_commit_plan_group_for_state(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn commit_warning_files_are_included_without_ai_content() {
+        for mode in ["single", "feature"] {
+            let files = vec![
+                ".env.development".to_string(),
+                "assets/icon.png".to_string(),
+                "dist/app.js".to_string(),
+            ];
+            let mut groups = super::fallback_commit_groups(&["src/app.ts".to_string()], mode);
+            super::include_unanalyzed_commit_files(&mut groups, &files, mode);
+            let planned = groups
+                .iter()
+                .flat_map(|group| group.files.iter())
+                .collect::<Vec<_>>();
+            assert_eq!(planned.len(), 4);
+            for file in &files {
+                assert!(planned.contains(&file));
+            }
+            if mode == "single" {
+                assert_eq!(groups.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn commit_warning_only_plan_commits_staged_content_preserving_unstaged() {
+        let directory =
+            std::env::temp_dir().join(format!("workbench-warning-commit-{}", uuid::Uuid::new_v4()));
+        let repository = directory.join("repo");
+        std::fs::create_dir_all(&repository).unwrap();
+        let path = repository.to_string_lossy().into_owned();
+        let run = |args: &[&str]| {
+            super::git_operation_output(
+                &path,
+                &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+                false,
+            )
+            .unwrap()
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.test"]);
+        std::fs::write(repository.join("README.md"), "example").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "chore(test): 初始化"]);
+        let state = crate::database::DatabaseState::new(directory.join("test.sqlite3")).unwrap();
+        state.connect().unwrap().execute("INSERT INTO repository_assets(path,name,last_scanned_at,updated_at) VALUES(?1,'测试','now','now')", [&path]).unwrap();
+        state
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO git_repositories(path,name,last_scanned_at) VALUES(?1,'测试','now')",
+                [&path],
+            )
+            .unwrap();
+        std::fs::write(repository.join(".env.development"), "APP_MODE=staged\n").unwrap();
+        run(&["add", "--", ".env.development"]);
+        std::fs::write(repository.join(".env.development"), "APP_MODE=unstaged\n").unwrap();
+        std::fs::write(repository.join("untracked.txt"), "keep").unwrap();
+        // 仅风险文件时即使请求 AI，也应本地生成，不能发送文件内容。
+        let plan = tauri::async_runtime::block_on(super::generate_commit_plan_for_state(
+            &state,
+            path.clone(),
+            "single".into(),
+            Some(true),
+        ))
+        .unwrap();
+        assert_eq!(plan.generator, "rules");
+        assert_eq!(plan.excluded_files, vec![".env.development"]);
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].files, vec![".env.development"]);
+        assert!(plan.summary.contains("仍纳入提交"));
+        super::execute_commit_plan_group_for_state(
+            &state,
+            path.clone(),
+            plan.groups[0].id.clone(),
+            "chore(config): 更新环境配置".into(),
+            plan.expected_state,
+        )
+        .unwrap();
+        assert_eq!(run(&["show", "HEAD:.env.development"]), "APP_MODE=staged");
+        assert_eq!(
+            std::fs::read_to_string(repository.join(".env.development")).unwrap(),
+            "APP_MODE=unstaged\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repository.join("untracked.txt")).unwrap(),
+            "keep"
+        );
+        assert!(run(&["diff", "--cached", "--name-only"]).is_empty());
+        drop(state);
+        assert!(directory.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     use super::{
         ai_blocked_conflict_files, ai_context_contains_sensitive_content, append_runtime_line,
         begin_conflicted_merge, binary_path, commit_group_for_path, commit_message_with_details,

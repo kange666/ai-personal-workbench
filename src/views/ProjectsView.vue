@@ -320,7 +320,7 @@ function currentSingleCommitGroup() {
   const groups = plan.groups.filter((group) => group.status !== "committed");
   if (groups.length !== 1) return null;
   const current = new Set(stagedFiles.value.map((file) => normalizeGitPath(file.path)));
-  const planned = new Set([...groups[0].files, ...plan.excludedFiles].map(normalizeGitPath));
+  const planned = new Set(groups[0].files.map(normalizeGitPath));
   return current.size === planned.size && [...current].every((path) => planned.has(path)) ? groups[0] : null;
 }
 function discardStaleCommitPlan() {
@@ -329,7 +329,6 @@ function discardStaleCommitPlan() {
   const current = new Set(gitStatus.value.changedFiles.map((file) => normalizeGitPath(file.path)));
   const planned = new Set([
     ...plan.groups.filter((group) => group.status !== "committed").flatMap((group) => group.files.map(normalizeGitPath)),
-    ...plan.excludedFiles.map(normalizeGitPath),
   ]);
   if (current.size !== planned.size || [...current].some((path) => !planned.has(path))) details.value.commitPlan = undefined;
 }
@@ -693,8 +692,13 @@ function closePullConflict() { if (!resolvingConflict.value) pullConflict.value 
 async function commitGroup(groupId: string, files: string[]) {
   if (!selected.value) return; const commitMessage = commitMessages[groupId]?.trim() ?? "";
   if (!files.length) return;
+  if (details.value.commitPlan) remindCommitFileRisks(details.value.commitPlan);
   const result = await runGitAction("提交修改", () => commitGitPlanGroup(selected.value!.path, groupId, commitMessage));
   if (result?.commitHash) postCommitPrompt.value = { commitHash: result.commitHash, message: commitMessage.split("\n")[0] || "提交已完成" };
+}
+function remindCommitFileRisks(plan: CommitPlan) {
+  if (!plan.excludedFiles.length) return;
+  recordGitOperation("提交文件提醒", "success", `以下文件可能含敏感信息、二进制或生成内容，仍会按所选范围提交，仅跳过 AI 内容分析：${plan.excludedFiles.join("、")}`);
 }
 async function commitManualMessage() {
   if (!selected.value || !stagedFiles.value.length) return;
@@ -710,9 +714,7 @@ async function commitManualMessage() {
       group = currentSingleCommitGroup();
     }
     if (!group) throw new Error("暂存区文件已变化，请刷新状态后重试。");
-    if (details.value.commitPlan?.excludedFiles.length) {
-      throw new Error(`以下已暂存文件因安全规则未提交：${details.value.commitPlan.excludedFiles.join("、")}`);
-    }
+    remindCommitFileRisks(details.value.commitPlan!);
     const result = await commitGitPlanGroup(path, group.id, commitMessage);
     recordGitOperation("手动提交", "success", result.message, result.output);
     message.value = result.message;
@@ -828,7 +830,7 @@ async function runSmartCommit(strategy: "ai" | "local" | "remote" = "ai") {
     } else {
       currentStep = 2; setSmartCommitStep(2, "running");
       const plan = await generateCommitPlan(path, "single", true);
-      if (plan.excludedFiles.length) throw new Error(`以下所选文件因敏感信息、二进制或生成内容未纳入提交：${plan.excludedFiles.join("、")}`);
+      remindCommitFileRisks(plan);
       const groups = plan.groups.filter((item) => item.status !== "committed");
       if (plan.groupingMode !== "single" || groups.length !== 1) throw new Error("没有生成单次完整提交建议。");
       const group = groups[0];
@@ -1084,7 +1086,7 @@ onBeforeUnmount(() => {
           <p v-if="!gitStatus?.hasUncommittedChanges" class="git-empty">当前工作区干净，没有可提交修改。</p>
           <div v-else-if="commitGroupingMode === 'single'" class="manual-commit-editor"><textarea v-model="manualCommitMessage" rows="5" :disabled="loading || !stagedFiles.length" aria-label="手动提交信息" placeholder="例如：feat(projects): 优化项目资产提交操作&#10;&#10;- 支持手动输入提交信息"></textarea><div><small>{{ stagedFiles.length ? `将提交暂存区中的 ${stagedFiles.length} 个文件` : "请先在上方将需要提交的文件添加到暂存区" }}</small><button class="button primary" :disabled="loading || !stagedFiles.length || !manualCommitMessage.trim()" @click="commitManualMessage">{{ loading ? "提交中…" : "提交暂存修改" }}</button></div></div>
           <p v-if="commitGroupingMode === 'feature' && gitStatus?.hasUncommittedChanges && details.commitPlan?.groupingMode !== 'feature'" class="git-empty">请先使用 AI 生成按功能关联的提交分组。</p>
-          <div v-if="details.commitPlan && details.commitPlan.groupingMode === commitGroupingMode && gitStatus?.hasUncommittedChanges" class="commit-plan-summary"><div class="commit-plan-meta"><span>风险 {{ details.commitPlan.riskLevel }}</span><span>{{ details.commitPlan.generator === "deepseek" ? "AI 生成" : "系统规则生成" }}</span><span>{{ details.commitPlan.groupingMode === "single" ? "全部合成一次" : "按功能关联分组" }}</span></div><p>{{ details.commitPlan.summary }}</p><p v-if="details.commitPlan.generationWarning" class="commit-generation-warning">{{ details.commitPlan.generationWarning }}</p><details v-if="details.commitPlan.excludedFiles.length" class="commit-excluded-files"><summary>{{ details.commitPlan.excludedFiles.length }} 个敏感文件、二进制或生成物未纳入提交</summary><p v-for="file in details.commitPlan.excludedFiles" :key="file">{{ file }}</p></details><template v-if="details.commitPlan.groupingMode === 'feature'"><article v-for="group in details.commitPlan.groups" :key="group.id"><div class="commit-group-title"><b>{{ group.title }}</b><i :class="{ committed: group.status === 'committed' }">{{ group.status === "committed" ? "已提交" : `${group.files.length} 个文件` }}</i></div><textarea v-model="commitMessages[group.id]" rows="4" :disabled="group.status === 'committed'" aria-label="提交信息和修改明细" placeholder="第一行填写提交标题；后续行可列出修改"></textarea><small>{{ group.riskNotes }}</small><details><summary>查看文件</summary><p v-for="file in group.files" :key="file">{{ file }}</p></details><button class="button primary small" :disabled="loading || group.status === 'committed'" @click="commitGroup(group.id, group.files)">提交本组</button></article></template></div>
+          <div v-if="details.commitPlan && details.commitPlan.groupingMode === commitGroupingMode && gitStatus?.hasUncommittedChanges" class="commit-plan-summary"><div class="commit-plan-meta"><span>风险 {{ details.commitPlan.riskLevel }}</span><span>{{ details.commitPlan.generator === "deepseek" ? "AI 生成" : "系统规则生成" }}</span><span>{{ details.commitPlan.groupingMode === "single" ? "全部合成一次" : "按功能关联分组" }}</span></div><p>{{ details.commitPlan.summary }}</p><p v-if="details.commitPlan.generationWarning" class="commit-generation-warning">{{ details.commitPlan.generationWarning }}</p><details v-if="details.commitPlan.excludedFiles.length" class="commit-excluded-files"><summary>{{ details.commitPlan.excludedFiles.length }} 个文件可能含敏感信息、二进制或生成内容：仍会提交，仅跳过 AI 内容分析</summary><p v-for="file in details.commitPlan.excludedFiles" :key="file">{{ file }}</p></details><template v-if="details.commitPlan.groupingMode === 'feature'"><article v-for="group in details.commitPlan.groups" :key="group.id"><div class="commit-group-title"><b>{{ group.title }}</b><i :class="{ committed: group.status === 'committed' }">{{ group.status === "committed" ? "已提交" : `${group.files.length} 个文件` }}</i></div><textarea v-model="commitMessages[group.id]" rows="4" :disabled="group.status === 'committed'" aria-label="提交信息和修改明细" placeholder="第一行填写提交标题；后续行可列出修改"></textarea><small>{{ group.riskNotes }}</small><details><summary>查看文件</summary><p v-for="file in group.files" :key="file">{{ file }}</p></details><button class="button primary small" :disabled="loading || group.status === 'committed'" @click="commitGroup(group.id, group.files)">提交本组</button></article></template></div>
         </section>
         <section v-if="postCommitPrompt" class="post-commit-guide"><div><small>提交已完成</small><b>{{ postCommitPrompt.message }}</b><code>{{ postCommitPrompt.commitHash.slice(0, 7) }}</code><p>提交只保存在本地，确认后可以推送到远程。</p></div><div><button class="button secondary" @click="postCommitPrompt = null">继续修改</button><button class="button primary" :disabled="loading || !canPush" @click="pushAfterCommit">推送到远程</button></div></section>
         <section v-if="gitStatus" class="git-safety-panel"><header><div><h3>安全撤销</h3><p>这些操作不会删除提交历史；临时保存会包含未跟踪文件。</p></div></header><div><button class="button secondary" :disabled="loading || !gitStatus.hasUncommittedChanges || gitStatus.mergeInProgress" @click="saveChangesTemporarily">临时保存修改</button><button class="button secondary" :disabled="loading || gitStatus.hasUncommittedChanges || !gitStatus.hasWorkbenchStash" @click="restoreTemporaryChanges">恢复临时修改</button><button class="button secondary" :disabled="loading || !gitStatus.mergeInProgress" @click="abortCurrentMerge">取消当前合并</button></div><small>已暂存文件可在上方文件列表中逐个“移出暂存区”，本地修改仍会保留。</small></section>

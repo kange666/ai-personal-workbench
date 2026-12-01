@@ -534,9 +534,9 @@ describe("项目资产列表操作", () => {
     expect(wrapper.get(".smart-commit-progress").classes()).toContain("completed");
   });
 
-  it.each(["excluded", "extra"])("智能提交建议存在 %s 范围问题时不自动提交推送", async (kind) => {
+  it.each(["missing", "extra"])("智能提交建议存在 %s 范围问题时不自动提交推送", async (kind) => {
     backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({ remoteUrl: "https://example.com/repo.git", hasUncommittedChanges: true, changedFiles: [{ path: "src/a.ts", indexStatus: "M", worktreeStatus: " ", label: "已暂存" }] }));
-    backend.generateCommitPlan.mockResolvedValue({ groupingMode: "single", excludedFiles: kind === "excluded" ? ["src/a.ts"] : [], groups: [{ status: "suggested", files: kind === "extra" ? ["src/a.ts", "src/unselected.ts"] : ["src/a.ts"] }] });
+    backend.generateCommitPlan.mockResolvedValue({ groupingMode: "single", excludedFiles: kind === "missing" ? ["src/a.ts"] : [], groups: [{ status: "suggested", files: kind === "extra" ? ["src/a.ts", "src/unselected.ts"] : [] }] });
     await renderView();
     await wrapper.findAll(".asset-row-actions button")[1].trigger("click");
     await flushPromises();
@@ -547,6 +547,32 @@ describe("项目资产列表操作", () => {
     expect(backend.smartSyncGitRepository).not.toHaveBeenCalled();
     expect(backend.pushGitRepository).not.toHaveBeenCalled();
     expect(wrapper.get(".smart-commit-progress").classes()).toContain("failed");
+  });
+
+  it.each(["manual", "smart"])("%s 提交仅含环境文件时只提醒，不中断提交", async (mode) => {
+    backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({ remoteUrl: "https://example.test/repo.git", hasUncommittedChanges: true, changedFiles: [{ path: ".env.development", indexStatus: "M", worktreeStatus: " ", label: "已暂存" }] }));
+    const plan = await backend.generateCommitPlan();
+    plan.excludedFiles = [".env.development"];
+    plan.groups[0].files = [".env.development"];
+    backend.generateCommitPlan.mockClear();
+    backend.generateCommitPlan.mockResolvedValue(plan);
+    await renderView();
+    await wrapper.findAll(".asset-row-actions button")[1].trigger("click");
+    await flushPromises();
+    if (mode === "smart") {
+      await wrapper.get('.git-changed-file-entry input[type="checkbox"]').setValue(true);
+      await wrapper.get(".smart-commit-button").trigger("click");
+    } else {
+      await wrapper.get('textarea[aria-label="手动提交信息"]').setValue("chore(config): 更新环境配置");
+      await wrapper.get(".manual-commit-editor .button.primary").trigger("click");
+    }
+    await flushPromises();
+    expect(backend.commitGitPlanGroup).toHaveBeenCalledTimes(1);
+    expect(wrapper.get(".git-operation-log").text()).toContain("仅跳过 AI 内容分析");
+    if (mode === "smart") {
+      expect(backend.pushGitRepository).toHaveBeenCalledTimes(1);
+      expect(wrapper.get(".smart-commit-progress").classes()).toContain("completed");
+    }
   });
 
   it.each(["generate", "commit", "sync", "push"])("智能提交在 %s 失败后停止，不重试提交或继续推送", async (phase) => {
