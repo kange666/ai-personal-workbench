@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import OperationNotice from "../components/OperationNotice.vue";
+import { publicError, copyReason } from "../utils/feedback";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import ProjectWorkspace from "../components/ProjectWorkspace.vue";
 import {
   abortGitRepositoryMerge,
   clearGitDefaultCredential,
@@ -133,11 +136,20 @@ let runtimeStateInitialized = false;
 const commitMessages = reactive<Record<string, string>>({});
 const selectedStageFiles = ref<string[]>([]);
 const autoFetchingRemote = ref(false);
+const remoteRequests = new Map<string, Promise<void>>();
+let statusRequest = 0;
+let assetRequest = 0;
+const smartReview = ref<{ path: string; plan: CommitPlan; files: string[]; subset: boolean } | null>(null);
+const retryRemote = ref<{ path: string; expectedState: string; pushOnly: boolean } | null>(null);
+const smartReviewPanel = ref<HTMLElement | null>(null);
 const remoteRefreshNote = ref("");
 const pullConflict = ref<GitPullConflict | null>(null);
 const resolvingConflict = ref(false);
 const commitGroupingMode = ref<CommitGroupingMode>("single");
 const manualCommitMessage = ref("");
+const manualDrafts = new Map<string, string>();
+const aiGenerating = ref(false);
+const copiedError = ref("");
 const discardConfirmationOpen = ref(false);
 const smartCommitRunning = ref(false);
 const smartCommitSteps = ref<SmartCommitStep[]>([]);
@@ -154,17 +166,33 @@ const categories = computed(() => Array.from(new Set(visibleAssets.value.map((it
 const runtimeMap = computed(() => new Map(runningProcesses.value.map((item) => [item.projectPath, item])));
 const stageableFiles = computed(() => gitStatus.value?.changedFiles.filter(hasUnstagedFile) ?? []);
 const stagedFiles = computed(() => gitStatus.value?.changedFiles.filter(hasStagedFile) ?? []);
+const changeGroups = computed(() => [
+  { title: "已暂存", files: stagedFiles.value },
+  { title: "未暂存", files: stageableFiles.value.filter(file => !hasStagedFile(file)) },
+].filter(group => group.files.length));
+const unresolved = computed(() => gitStatus.value?.changedFiles.filter(file =>
+  ["DD","AU","UD","UA","DU","AA","UU"].includes(file.indexStatus + file.worktreeStatus)) ?? []);
+// 未勾选时保留原来的“提交整个暂存区”入口。有勾选时，手动提交仅取其中已暂存的部分。
+const commitFilesInScope = computed(() => selectedStageFiles.value.length
+  ? stagedFiles.value.filter(file => selectedStageFiles.value.includes(file.path)) : stagedFiles.value);
 const selectedStageableFiles = computed(() => stageableFiles.value.filter((file) => selectedStageFiles.value.includes(file.path)));
+const smartAdds = computed(() => selectedStageableFiles.value.some(file => !hasStagedFile(file)));
+const partialSelection = computed(() => commitFilesInScope.value.some(hasUnstagedFile));
+const commitScope = computed(() => new Set(commitFilesInScope.value.map(file => normalizeGitPath(file.path))));
+function groupInScope(files: string[]) {
+  return files.length > 0 && files.every(file => commitScope.value.has(normalizeGitPath(file)));
+}
 const allChangedFilesSelected = computed(() => Boolean(gitStatus.value?.changedFiles.length) && gitStatus.value!.changedFiles.every((file) => selectedStageFiles.value.includes(file.path)));
 const canPush = computed(() => {
   if (!gitStatus.value?.remoteUrl) return false;
   return gitStatus.value.upstream ? gitStatus.value.ahead > 0 : details.value.commits.length > 0;
 });
 
+watch(error, () => { copiedError.value = ""; });
 watch([message, error], ([nextMessage, nextError]) => {
   if (feedbackTimer) window.clearTimeout(feedbackTimer);
   feedbackTimer = undefined;
-  if (!nextMessage && !nextError) return;
+  if (nextError || !nextMessage) return;
   feedbackTimer = window.setTimeout(() => {
     message.value = "";
     error.value = "";
@@ -174,12 +202,10 @@ watch([message, error], ([nextMessage, nextError]) => {
 const smartCommitBlockedReason = computed(() => {
   if (!gitStatus.value) return "仓库状态尚未加载";
   if (loading.value || smartCommitRunning.value) return "当前有 Git 操作正在执行";
+  if (unresolved.value.length) return "有尚未解决的冲突，请先查看并处理冲突文件";
   if (gitStatus.value.mergeInProgress) return "请先完成或取消当前合并";
-  if (!gitStatus.value.remoteUrl) return "当前项目没有配置 origin 远程仓库";
+  if (smartReview.value) return "请先确认或取消待提交的建议";
   if (!selectedStageFiles.value.length) return "请先选择要提交的变更文件";
-  if (gitStatus.value.changedFiles.some((file) => hasStagedFile(file) && hasUnstagedFile(file))) return "存在部分暂存文件，请使用“提交暂存修改”保留暂存范围，再同步远程";
-  const unselectedStaged = gitStatus.value.changedFiles.filter((file) => hasStagedFile(file) && !selectedStageFiles.value.includes(file.path));
-  if (unselectedStaged.length) return "暂存区还有未选择文件，请一并选择或先移出暂存区";
   return "";
 });
 const canSmartCommit = computed(() => !smartCommitBlockedReason.value);
@@ -251,6 +277,14 @@ function hasUnstagedFile(file: GitChangedFile) { return file.worktreeStatus !== 
 function stageFileLabel(file: GitChangedFile) { return hasStagedFile(file) ? (hasUnstagedFile(file) ? "部分已暂存" : "已暂存") : "未暂存"; }
 function normalizeGitPath(path: string) { return path.replaceAll("\\", "/"); }
 function toggleAllChangedFiles(event: Event) { selectedStageFiles.value = (event.target as HTMLInputElement).checked ? (gitStatus.value?.changedFiles.map((file) => file.path) ?? []) : []; }
+function selectGroup(files: GitChangedFile[], checked: boolean) {
+  const paths = new Set(selectedStageFiles.value);
+  for (const file of files) {
+    if (checked) paths.add(file.path);
+    else paths.delete(file.path);
+  }
+  selectedStageFiles.value = [...paths];
+}
 function isDiffLoading(path: string) { return diffLoadingPaths.value.includes(path); }
 function branchSyncSummary(item: RepositoryAsset) {
   if (item.aheadCount > 0 && item.behindCount > 0) return `领先 ${item.aheadCount} · 落后 ${item.behindCount}`;
@@ -304,7 +338,7 @@ function appendGeneratedCommitMessage(current: string, generated: string) {
   if (!additions.length) return existing;
   return `${existing}${existing.includes("\n\n") ? "\n" : "\n\n"}${additions.join("\n")}`;
 }
-// 两个 AI 入口共用完整信息格式；智能提交传入空原文，手动入口保留原文并追加。
+// 两个 AI 入口都保留手写内容，只追加不同的明细。
 function applyGeneratedCommitPlan(plan: CommitPlan, existing: string) {
   details.value.commitPlan = plan;
   syncCommitMessages();
@@ -319,18 +353,18 @@ function currentSingleCommitGroup() {
   if (!plan || plan.groupingMode !== "single") return null;
   const groups = plan.groups.filter((group) => group.status !== "committed");
   if (groups.length !== 1) return null;
-  const current = new Set(stagedFiles.value.map((file) => normalizeGitPath(file.path)));
+  const current = new Set(commitFilesInScope.value.map((file) => normalizeGitPath(file.path)));
   const planned = new Set(groups[0].files.map(normalizeGitPath));
   return current.size === planned.size && [...current].every((path) => planned.has(path)) ? groups[0] : null;
 }
 function discardStaleCommitPlan() {
   const plan = details.value.commitPlan;
   if (!plan || !gitStatus.value) return;
-  const current = new Set(gitStatus.value.changedFiles.map((file) => normalizeGitPath(file.path)));
+  const current = new Set(stagedFiles.value.map((file) => normalizeGitPath(file.path)));
   const planned = new Set([
     ...plan.groups.filter((group) => group.status !== "committed").flatMap((group) => group.files.map(normalizeGitPath)),
   ]);
-  if (current.size !== planned.size || [...current].some((path) => !planned.has(path))) details.value.commitPlan = undefined;
+  if (!planned.size || [...planned].some((path) => !current.has(path))) details.value.commitPlan = undefined;
 }
 
 async function load() {
@@ -364,47 +398,113 @@ async function refreshRuntime() {
     runtimeStateInitialized = true;
   } catch { /* 轮询失败不覆盖用户正在查看的操作消息。 */ }
 }
+async function retryGitStatus(path: string) {
+  if (loading.value) return;
+  loading.value = true;
+  error.value = "";
+  try { await loadGitStatus(path); }
+  catch (cause) { if (selected.value?.path === path) error.value = String(cause); }
+  finally { loading.value = false; }
+}
 async function loadGitStatus(path: string) {
-  gitStatus.value = await getGitRepositoryStatus(path);
-  selectedStageFiles.value = [];
-  const changedPaths = new Set(gitStatus.value.changedFiles.map((file) => file.path));
-  for (const path of Object.keys(fileDiffs)) if (!changedPaths.has(path)) delete fileDiffs[path];
+  const request = ++statusRequest;
+  const status = await getGitRepositoryStatus(path);
+  if (request !== statusRequest || selected.value?.path !== path) return;
+  const previous = gitStatus.value;
+  const sameBranch = previous?.repositoryPath === path && previous.currentBranch === status.currentBranch;
+  const invalidated = !sameBranch || previous.stagedRevision !== status.stagedRevision;
+  gitStatus.value = status;
+  const changedPaths = new Set(status.changedFiles.map(file => file.path));
+  selectedStageFiles.value = sameBranch ? selectedStageFiles.value.filter(file => changedPaths.has(file)) : [];
+  // 保留勾选，但不复用过时的文件差异。
+  for (const key of Object.keys(fileDiffs)) delete fileDiffs[key];
+  if (invalidated) {
+    discardConfirmationOpen.value = false;
+    if (smartReview.value && !smartCommitRunning.value) {
+      manualCommitMessage.value = smartCommitMessage.value;
+      smartReview.value = null;
+      error.value = "分支或暂存内容已更新，已保留提交文字，请重新核对。";
+    }
+    if (previous) details.value.commitPlan = undefined;
+  }
   switchBranch.value = gitStatus.value.currentBranch;
   mergeBranch.value = "";
   credentialUsername.value = gitStatus.value.credential.username || "lzsk";
 }
-async function autoFetchRemoteStatus(path: string) {
-  if (!gitStatus.value || (!gitStatus.value.remoteUrl && !gitStatus.value.remoteBranches?.length) || autoFetchingRemote.value) return;
+function autoFetchRemoteStatus(path: string) {
+  const pending = remoteRequests.get(path);
+  if (pending) return pending;
+  if (!gitStatus.value || (!gitStatus.value.remoteUrl && !gitStatus.value.remoteBranches?.length)) return;
   autoFetchingRemote.value = true;
   remoteRefreshNote.value = "正在自动更新远程状态…";
-  try {
-    const result = await fetchGitRepository(path);
-    recordGitOperation("自动更新远程", "success", result.message, result.output);
-    await loadGitStatus(path);
-    remoteRefreshNote.value = gitStatus.value?.behind
-      ? `发现 ${gitStatus.value.behind} 个远程新提交，可以拉取。`
-      : "远程状态已更新，当前没有新代码。";
-  } catch (cause) {
-    remoteRefreshNote.value = `自动更新远程失败：${String(cause)}`;
-    recordGitOperation("自动更新远程", "error", "自动更新远程失败", String(cause));
-  } finally {
-    autoFetchingRemote.value = false;
+  const task = (async () => {
+    try {
+      const result = await fetchGitRepository(path);
+      if (selected.value?.path !== path) return;
+      recordGitOperation("自动更新远程", "success", result.message, result.output);
+      // 后台刷新不替换正在审核的工作区和勾选状态。
+      const next = await getGitRepositoryStatus(path);
+      if (selected.value?.path !== path || gitStatus.value?.currentBranch !== next.currentBranch) return;
+      Object.assign(gitStatus.value, { ahead: next.ahead, behind: next.behind, upstream: next.upstream, remoteBranches: next.remoteBranches });
+      remoteRefreshNote.value = next.behind ? `发现 ${next.behind} 个远程新提交，可以拉取。` : "远程状态已更新，当前没有新代码。";
+    } catch (cause) {
+      if (selected.value?.path !== path) return;
+      remoteRefreshNote.value = `自动更新远程失败：${publicError(String(cause))}`;
+      recordGitOperation("自动更新远程", "error", "远程状态未更新，仍可本地提交", String(cause));
+    }
+  })().finally(() => {
+    remoteRequests.delete(path);
+    if (selected.value?.path === path) autoFetchingRemote.value = false;
+  });
+  remoteRequests.set(path, task);
+  return task;
+}
+async function waitForRemote(path: string) {
+  const request = assetRequest;
+  const pending = remoteRequests.get(path);
+  if (pending) {
+    remoteRefreshNote.value = "正在等待本次远程刷新结束，随后继续操作…";
+    await pending;
   }
+  if (request !== assetRequest || selected.value?.path !== path) throw new Error("项目已切换，操作已取消。");
 }
 async function openGitOperations() {
   activeTab.value = "git";
-  if (!selected.value) return;
+  const path = selected.value?.path;
+  if (!path) return;
   try {
-    if (gitStatus.value?.repositoryPath !== selected.value.path) await loadGitStatus(selected.value.path);
-    await autoFetchRemoteStatus(selected.value.path);
+    if (gitStatus.value?.repositoryPath !== path) await loadGitStatus(path);
+    if (selected.value?.path === path) await autoFetchRemoteStatus(path);
   } catch (cause) {
+    if (selected.value?.path !== path) return;
     error.value = String(cause);
     gitStatus.value = null;
   }
 }
+function rememberManualDraft() {
+  const path = selected.value?.path;
+  if (!path) return;
+  const text = smartReview.value ? smartCommitMessage.value : manualCommitMessage.value;
+  manualDrafts.set(path, text);
+}
+function closeAsset() {
+  rememberManualDraft();
+  assetRequest++;
+  statusRequest++;
+  selected.value = null;
+}
 async function openAsset(item: RepositoryAsset, tab: "overview" | "relations" | "git" = "overview", refreshRemote = true) {
+  const request = ++assetRequest;
   const assetChanged = selected.value?.path !== item.path;
   if (assetChanged) {
+    rememberManualDraft();
+    pullConflict.value = null;
+    message.value = "";
+    ++statusRequest;
+    autoFetchingRemote.value = remoteRequests.has(item.path);
+    selectedStageFiles.value = [];
+    smartReview.value = null;
+    retryRemote.value = null;
     gitOperationLogs.value = [];
     for (const path of Object.keys(fileDiffs)) delete fileDiffs[path];
     diffLoadingPaths.value = [];
@@ -418,7 +518,7 @@ async function openAsset(item: RepositoryAsset, tab: "overview" | "relations" | 
     smartCommitSteps.value = [];
     smartCommitMessage.value = "";
     smartConflict.value = null;
-    manualCommitMessage.value = "";
+    manualCommitMessage.value = manualDrafts.get(item.path) ?? "";
     gitStatus.value = null;
     details.value = { conversations: [], commits: [], associations: [], nextAction: "" };
   }
@@ -426,21 +526,34 @@ async function openAsset(item: RepositoryAsset, tab: "overview" | "relations" | 
   try {
     if (tab === "git") {
       const [assetDetails] = await Promise.all([getRepositoryAssetDetails(item.path), loadGitStatus(item.path)]);
+      if (request !== assetRequest || selected.value?.path !== item.path) return;
       details.value = assetDetails;
     } else {
-      details.value = await getRepositoryAssetDetails(item.path);
+      const assetDetails = await getRepositoryAssetDetails(item.path);
+      if (request !== assetRequest || selected.value?.path !== item.path) return;
+      details.value = assetDetails;
     }
     discardStaleCommitPlan();
     syncCommitMessages();
-    if (assetChanged && details.value.commitPlan?.groupingMode === "single") {
+    if (assetChanged && !manualDrafts.has(item.path) && !manualCommitMessage.value && details.value.commitPlan?.groupingMode === "single") {
       manualCommitMessage.value = details.value.commitPlan.groups.find((group) => group.status !== "committed")?.commitMessage ?? "";
     }
     if (tab === "git" && refreshRemote) await autoFetchRemoteStatus(item.path);
-  } catch (cause) { error.value = String(cause); details.value = { conversations: [], commits: [], associations: [], nextAction: "" }; gitStatus.value = null; }
+  } catch (cause) {
+    if (request !== assetRequest || selected.value?.path !== item.path) return;
+    error.value = String(cause);
+  }
 }
 async function refreshSelected() {
-  const path = selected.value?.path; await load(); if (!path) return;
-  const refreshed = assets.value.find((item) => item.path === path); if (refreshed) await openAsset(refreshed, activeTab.value, false);
+  const path = selected.value?.path;
+  if (!path) return;
+  try {
+    assets.value = await listRepositoryAssets();
+    const refreshed = assets.value.find(item => item.path === path);
+    if (refreshed && selected.value?.path === path) await openAsset(refreshed, activeTab.value, false);
+  } catch (cause) {
+    if (selected.value?.path === path) error.value = "操作已完成，读取最新项目状态失败。" + publicError(String(cause));
+  }
 }
 async function scan() {
   loading.value = true; error.value = ""; message.value = "";
@@ -603,12 +716,10 @@ async function persistScanConfiguration(runAfterSave = false) {
   } catch (cause) { error.value = String(cause); }
   finally { scanSaving.value = false; }
 }
-function continueWork() {
-  const conversation = details.value.conversations[0];
-  if (conversation) router.push({ path: "/tokens", query: { conversation: conversation.id } });
-  else router.push({ path: "/work-records", query: { project: selected.value?.name || "" } });
-}
 function openAssociation(route: string) { if (/^https?:\/\//i.test(route)) window.open(route, "_blank", "noopener,noreferrer"); else if (route) router.push(route); }
+async function copyGitError() {
+  copiedError.value = await copyReason(error.value);
+}
 async function copyRuntimeLog() {
   const log = selectedRuntime.value?.logExcerpt || selectedRuntime.value?.errorMessage || "暂无运行日志";
   await navigator.clipboard.writeText(log);
@@ -622,36 +733,55 @@ async function openRuntimeUrl(url: string) {
     else window.open(url, "_blank", "noopener,noreferrer");
   } catch (cause) { error.value = String(cause); }
 }
+function commitFormatOk(value: string) {
+  return /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)\([^\s()]+\): .+/.test(value.trim());
+}
+function formatMessage(value: string) {
+  const [first, ...details] = value.trim().split(/\r?\n/);
+  const title = commitFormatOk(first) ? first : "chore(project): " + first;
+  const rows = details.map(text => text.trim()).filter(Boolean).map(text => "- " + text.replace(/^[-*]\s*/, ""));
+  return rows.length ? title + "\n\n" + rows.join("\n") : title;
+}
 async function planCommit() {
-  if (!selected.value) return; loading.value = true; error.value = "";
+  if (!selected.value || loading.value || unresolved.value.length) return;
+  const path = selected.value.path;
+  loading.value = true; aiGenerating.value = true; error.value = "";
   try {
     const existing = manualCommitMessage.value;
-    const plan = await generateCommitPlan(selected.value.path, commitGroupingMode.value, true);
+    const files = commitFilesInScope.value.map(file => file.path);
+    const plan = await generateCommitPlan(path, commitGroupingMode.value, true, files, gitStatus.value?.stagedRevision);
+    if (selected.value?.path !== path) return;
     applyGeneratedCommitPlan(plan, existing);
-    message.value = existing.trim() && commitGroupingMode.value === "single" ? "AI 修改明细已追加，Git 暂存区没有变化。" : "提交建议已生成，Git 暂存区没有变化。";
+    message.value = plan.generationWarning || (existing.trim() && commitGroupingMode.value === "single" ? "AI 修改明细已追加，Git 暂存区没有变化。" : "提交建议已生成，Git 暂存区没有变化。");
   }
-  catch (cause) { error.value = String(cause); } finally { loading.value = false; }
+  catch (cause) { if (selected.value?.path === path) error.value = String(cause); }
+  finally { loading.value = false; aiGenerating.value = false; }
 }
 function recordGitOperation(action: string, status: "success" | "error", resultMessage: string, output = "") {
   gitOperationLogs.value.unshift({
     id: Date.now() + Math.floor(Math.random() * 1000),
     action,
     status,
-    message: resultMessage,
-    output,
+    message: publicError(resultMessage),
+    output: publicError(output),
     occurredAt: new Date().toISOString(),
   });
   gitOperationLogs.value = gitOperationLogs.value.slice(0, 20);
 }
 async function runGitAction(actionName: string, action: () => Promise<GitOperationResult>): Promise<GitOperationResult | null> {
+  const path = selected.value?.path;
+  if (!path || loading.value) return null;
   loading.value = true; error.value = ""; message.value = "";
   try {
+    await waitForRemote(path);
     const result = await action();
+    if (selected.value?.path !== path) return null;
     message.value = result.message;
     recordGitOperation(actionName, "success", result.message, result.output);
     await refreshSelected();
-    return result;
+    return selected.value?.path === path ? result : null;
   } catch (cause) {
+    if (selected.value?.path !== path) return null;
     error.value = String(cause);
     recordGitOperation(actionName, "error", "操作失败", String(cause));
     return null;
@@ -662,7 +792,9 @@ async function pullRepository() {
   const path = selected.value.path;
   loading.value = true; error.value = ""; message.value = "";
   try {
+    await waitForRemote(path);
     const result = await pullGitRepository(path);
+    if (selected.value?.path !== path) return;
     message.value = result.message;
     recordGitOperation("拉取代码", result.conflict ? "error" : "success", result.message, result.output);
     if (result.conflict) {
@@ -690,10 +822,14 @@ async function resolvePullConflict(strategy: "local" | "remote" | "ai") {
 }
 function closePullConflict() { if (!resolvingConflict.value) pullConflict.value = null; }
 async function commitGroup(groupId: string, files: string[]) {
-  if (!selected.value) return; const commitMessage = commitMessages[groupId]?.trim() ?? "";
-  if (!files.length) return;
+  if (!selected.value || loading.value) return; const commitMessage = commitMessages[groupId]?.trim() ?? "";
+  if (!groupInScope(files) || unresolved.value.length || !commitMessage) return;
   if (details.value.commitPlan) remindCommitFileRisks(details.value.commitPlan);
-  const result = await runGitAction("提交修改", () => commitGitPlanGroup(selected.value!.path, groupId, commitMessage));
+  const path = selected.value.path;
+  const revision = gitStatus.value?.stagedRevision;
+  const expected = details.value.commitPlan?.expectedState;
+  const result = await runGitAction("提交修改", () => commitGitPlanGroup(path, groupId, commitMessage, expected, revision));
+  if (result?.commitHash) { retryRemote.value = null; smartConflict.value = null; }
   if (result?.commitHash) postCommitPrompt.value = { commitHash: result.commitHash, message: commitMessage.split("\n")[0] || "提交已完成" };
 }
 function remindCommitFileRisks(plan: CommitPlan) {
@@ -701,27 +837,37 @@ function remindCommitFileRisks(plan: CommitPlan) {
   recordGitOperation("提交文件提醒", "success", `以下文件可能含敏感信息、二进制或生成内容，仍会按所选范围提交，仅跳过 AI 内容分析：${plan.excludedFiles.join("、")}`);
 }
 async function commitManualMessage() {
-  if (!selected.value || !stagedFiles.value.length) return;
+  if (!selected.value || unresolved.value.length || !commitFilesInScope.value.length || loading.value) return;
   const path = selected.value.path;
   const commitMessage = manualCommitMessage.value.trim();
   if (!commitMessage) { error.value = "请先输入提交信息。"; return; }
   loading.value = true; error.value = ""; message.value = "";
   try {
+    const files = commitFilesInScope.value.map(file => file.path);
+    const revision = gitStatus.value?.stagedRevision;
+    await waitForRemote(path);
     let group = currentSingleCommitGroup();
     if (!group) {
-      details.value.commitPlan = await generateCommitPlan(path, "single", false);
+      const plan = await generateCommitPlan(path, "single", false, files, revision);
+      if (selected.value?.path !== path) return;
+      details.value.commitPlan = plan;
       syncCommitMessages();
       group = currentSingleCommitGroup();
     }
     if (!group) throw new Error("暂存区文件已变化，请刷新状态后重试。");
     remindCommitFileRisks(details.value.commitPlan!);
-    const result = await commitGitPlanGroup(path, group.id, commitMessage);
+    const result = await commitGitPlanGroup(path, group.id, commitMessage, details.value.commitPlan?.expectedState, revision);
+    manualDrafts.delete(path);
+    if (selected.value?.path !== path) return;
+    selectedStageFiles.value = selectedStageFiles.value.filter(file => !files.includes(file));
+    retryRemote.value = null; smartConflict.value = null;
     recordGitOperation("手动提交", "success", result.message, result.output);
     message.value = result.message;
     manualCommitMessage.value = "";
     postCommitPrompt.value = result.commitHash ? { commitHash: result.commitHash, message: commitMessage.split("\n")[0] } : null;
     await refreshSelected();
   } catch (cause) {
+    if (selected.value?.path !== path) return;
     error.value = String(cause);
     recordGitOperation("手动提交", "error", "提交失败", String(cause));
   } finally { loading.value = false; }
@@ -789,128 +935,175 @@ async function discardSelectedFiles() {
 function setSmartCommitStep(index: number, status: SmartCommitStep["status"], detail = "") {
   smartCommitSteps.value = smartCommitSteps.value.map((step, stepIndex) => stepIndex === index ? { ...step, status, detail } : step);
 }
-async function runSmartCommit(strategy: "ai" | "local" | "remote" = "ai") {
-  if (!selected.value || loading.value || smartCommitRunning.value) return;
-  const resume = smartConflict.value?.path === selected.value.path ? smartConflict.value : null;
-  if (!resume && !canSmartCommit.value) { error.value = smartCommitBlockedReason.value; return; }
-  const path = selected.value.path;
-  const files = [...(smartConflict.value?.path === path ? smartConflict.value.files : selectedStageFiles.value)];
-  smartConflict.value = null;
-  if (!resume) smartCommitMessage.value = "";
+function startCommitSteps() {
   smartCommitSteps.value = [
-    { id: "stage", label: "添加选中文件到暂存区", status: "pending", detail: "" },
-    { id: "fetch", label: "更新远程状态", status: "pending", detail: "" },
-    { id: "plan", label: "AI 生成提交信息", status: "pending", detail: "" },
-    { id: "commit", label: "提交本地代码", status: "pending", detail: "" },
-    { id: "pull", label: "拉取远程代码", status: "pending", detail: "" },
-    { id: "merge", label: "AI 智能合并冲突", status: "pending", detail: "" },
-    { id: "mergeCommit", label: "完成合并提交", status: "pending", detail: "" },
-    { id: "push", label: "推送远程", status: "pending", detail: "" },
-  ];
-  smartCommitRunning.value = true; loading.value = true; error.value = ""; message.value = "";
-  let currentStep = 0;
+    ["stage", "核对暂存范围"], ["plan", "生成提交信息"], ["commit", "本地提交"],
+    ["fetch", "更新远程状态"], ["pull", "拉取远程代码"], ["merge", "处理冲突"],
+    ["mergeCommit", "完成合并提交"], ["push", "推送远程"],
+  ].map(([id, label]) => ({ id, label, status: "pending" as const, detail: "" }));
+}
+function cancelSmartReview() {
+  manualCommitMessage.value = smartCommitMessage.value;
+  smartReview.value = null;
+  smartCommitSteps.value = [];
+}
+async function prepareSmartCommit() {
+  if (!selected.value || !gitStatus.value || !canSmartCommit.value) return;
+  const path = selected.value.path;
+  const files = [...selectedStageFiles.value];
+  const subset = stagedFiles.value.some(file => !files.includes(file.path));
+  const stageable = selectedStageableFiles.value.filter(file => !hasStagedFile(file)).map(file => file.path);
+  let revision = gitStatus.value.stagedRevision;
+  startCommitSteps();
+  smartCommitMessage.value = "";
+  smartCommitRunning.value = true;
+  loading.value = true; error.value = ""; message.value = "";
+  let step = 0;
   try {
     setSmartCommitStep(0, "running", `${files.length} 个文件`);
-    const stageable = gitStatus.value?.changedFiles.filter((file) => files.includes(file.path) && hasUnstagedFile(file) && !hasStagedFile(file)).map((file) => file.path) ?? [];
-    if (!resume && stageable.length) {
+    await waitForRemote(path);
+    if (stageable.length) {
+      // 入口明确标明“暂存并预览”。部分暂存文件永远不在这里整文件 add。
       const result = await stageGitRepositoryChanges(path, stageable);
+      if (selected.value?.path !== path) return;
       recordGitOperation("智能提交 · 添加文件", "success", result.message, result.output);
+      await loadGitStatus(path);
+      if (selected.value?.path !== path) return;
+      revision = gitStatus.value.stagedRevision;
     }
-    setSmartCommitStep(0, "done", resume ? "本地修改已提交，无需再次暂存" : stageable.length ? `已暂存 ${stageable.length} 个文件` : "所选文件已在暂存区");
-
-    currentStep = 1; setSmartCommitStep(1, "running");
-    const fetchResult = await fetchGitRepository(path);
-    recordGitOperation("智能提交 · 更新远程", "success", fetchResult.message, fetchResult.output);
-    setSmartCommitStep(1, "done", fetchResult.message);
-
-    let localExpectedState = resume?.expectedState ?? "";
-    if (resume) {
-      setSmartCommitStep(2, "done", "沿用已生成信息");
-      setSmartCommitStep(3, "done", "本地提交已保留，不重复提交");
-    } else {
-      currentStep = 2; setSmartCommitStep(2, "running");
-      const plan = await generateCommitPlan(path, "single", true);
-      remindCommitFileRisks(plan);
-      const groups = plan.groups.filter((item) => item.status !== "committed");
-      if (plan.groupingMode !== "single" || groups.length !== 1) throw new Error("没有生成单次完整提交建议。");
-      const group = groups[0];
-      const planned = new Set(group.files.map(normalizeGitPath));
-      const selectedFiles = files.map(normalizeGitPath);
-      if (planned.size !== selectedFiles.length || selectedFiles.some((file) => !planned.has(file))) throw new Error("提交建议与所选暂存范围不一致，请重新检查。");
-      if (!plan.expectedState) throw new Error("无法校验生成时的暂存内容，已停止自动提交。");
-      applyGeneratedCommitPlan(plan, "");
-      smartCommitMessage.value = manualCommitMessage.value;
-      commitGroupingMode.value = "single";
-      setSmartCommitStep(2, "done", "完整提交信息已生成");
-
-      currentStep = 3; setSmartCommitStep(3, "running");
-      const result = await commitGitPlanGroup(path, group.id, smartCommitMessage.value, plan.expectedState);
-      recordGitOperation("智能提交 · 提交代码", "success", result.message, result.output);
-      setSmartCommitStep(3, "done", result.commitHash?.slice(0, 7) || result.message);
-      postCommitPrompt.value = { commitHash: result.commitHash, message: smartCommitMessage.value.split("\n")[0] };
-      manualCommitMessage.value = "";
-      // 拉取前再次校验本地提交和暂存树，避免夹带并发修改。
-      const stagedTree = plan.expectedState.split(":")[1];
-      if (!result.commitHash || !stagedTree) throw new Error("提交完成，但无法校验拉取范围，已停止自动拉取。");
-      localExpectedState = `${result.commitHash}:${stagedTree}`;
-    }
-    currentStep = 4; setSmartCommitStep(4, "running", "本地修改已提交，正在同步远程");
-    const syncResult = await smartSyncGitRepository(path, [], strategy, (progress) => {
-      if (progress.phase === "merge") {
-        setSmartCommitStep(4, "done", "检测到远程冲突");
-        currentStep = 5;
-      } else if (progress.phase === "commit") {
-        setSmartCommitStep(5, "done", "冲突已解决");
-        currentStep = 6;
-      } else if (progress.phase === "restore") {
-        setSmartCommitStep(4, "done", "远程代码已同步");
-        setSmartCommitStep(5, "done", currentStep >= 5 ? "冲突已解决" : "无冲突，无需 AI 合并");
-        currentStep = 6;
-      }
-      setSmartCommitStep(currentStep, "running", progress.detail);
-    }, localExpectedState);
-    if (syncResult.conflict) {
-      currentStep = 5;
-      setSmartCommitStep(4, "done", "检测到远程冲突");
-      setSmartCommitStep(5, "waiting", syncResult.message);
-      setSmartCommitStep(6, "pending", "等待冲突解决");
-      smartConflict.value = { path, files, expectedState: syncResult.expectedState, conflict: syncResult.conflict };
-      recordGitOperation("智能提交 · 冲突待处理", "error", syncResult.message, syncResult.output);
+    setSmartCommitStep(0, "done", `选中 ${files.length} 项，新增暂存 ${stageable.length} 项`);
+    step = 1; setSmartCommitStep(1, "running");
+    const plan = await generateCommitPlan(path, "single", true, files, revision);
+    if (selected.value?.path !== path) return;
+    const groups = plan.groups.filter(item => item.status !== "committed");
+    if (plan.groupingMode !== "single" || groups.length !== 1) throw new Error("没有生成单次完整提交建议。");
+    const planned = new Set(groups[0].files.map(normalizeGitPath));
+    if (planned.size !== files.length || files.some(file => !planned.has(normalizeGitPath(file)))) throw new Error("提交建议与所选暂存范围不一致，请刷新核对。");
+    if (!plan.expectedState) throw new Error("无法校验生成时的暂存内容，请刷新后重试。");
+    applyGeneratedCommitPlan(plan, manualCommitMessage.value);
+    smartCommitMessage.value = manualCommitMessage.value;
+    commitGroupingMode.value = "single";
+    setSmartCommitStep(1, "done", plan.generationWarning || (plan.generator === "deepseek" ? "AI 已生成" : "本地规则生成"));
+    setSmartCommitStep(2, "waiting", "等待确认");
+    smartReview.value = { path, plan, files, subset };
+    await nextTick();
+    smartReviewPanel.value?.scrollIntoView?.({ block: "nearest" });
+  } catch (cause) {
+    if (selected.value?.path !== path) return;
+    error.value = String(cause);
+    setSmartCommitStep(step, "failed", error.value);
+    recordGitOperation("准备提交", "error", "没有创建提交", error.value);
+  } finally {
+    loading.value = false; smartCommitRunning.value = false;
+  }
+}
+async function confirmSmartCommit(push: boolean) {
+  const review = smartReview.value;
+  if (!review || selected.value?.path !== review.path || !smartCommitMessage.value.trim() || loading.value) return;
+  const { path, plan, subset } = review;
+  const group = plan.groups.find(item => item.status !== "committed")!;
+  const text = smartCommitMessage.value.trim();
+  const revision = gitStatus.value?.stagedRevision;
+  if (push && !gitStatus.value?.remoteUrl) return;
+  loading.value = true; smartCommitRunning.value = true; error.value = ""; message.value = "";
+  try {
+    setSmartCommitStep(2, "running");
+    await waitForRemote(path);
+    remindCommitFileRisks(plan);
+    const result = await commitGitPlanGroup(path, group.id, text, plan.expectedState, revision);
+    manualDrafts.delete(path);
+    if (selected.value?.path !== path) return;
+    selectedStageFiles.value = [];
+    smartReview.value = null;
+    manualCommitMessage.value = "";
+    retryRemote.value = null;
+    smartConflict.value = null;
+    recordGitOperation("智能提交 · 本地提交", "success", result.message, result.output);
+    setSmartCommitStep(2, "done", result.commitHash?.slice(0, 7) || result.message);
+    postCommitPrompt.value = result.commitHash ? { commitHash: result.commitHash, message: text.split("\n")[0] } : null;
+    if (!push || !result.commitHash) {
+      smartCommitSteps.value = smartCommitSteps.value.slice(0, 3);
+      message.value = result.message;
+      await refreshSelected();
       return;
     }
-    recordGitOperation("智能提交 · 拉取与合并", "success", syncResult.message, syncResult.output);
-    setSmartCommitStep(4, "done", syncResult.message);
-    setSmartCommitStep(5, "done", syncResult.conflictsResolved ? "冲突已自动处理" : "无冲突，无需 AI 合并");
-    setSmartCommitStep(6, "done", syncResult.expectedState.split(":")[0] === localExpectedState.split(":")[0] ? "无需新增合并提交" : "远程同步及必要的合并提交已完成");
-    if (!syncResult.expectedState || syncResult.stagedFiles.length) throw new Error("同步后暂存状态异常，已停止自动推送。");
+    const tree = plan.expectedState!.split(":")[1];
+    retryRemote.value = { path, expectedState: `${result.commitHash}:${tree}`, pushOnly: subset };
+  } catch (cause) {
+    if (selected.value?.path !== path) return;
+    error.value = String(cause);
+    setSmartCommitStep(2, "failed", error.value);
+    recordGitOperation("智能提交 · 本地提交", "error", "本地提交未完成", error.value);
+    return;
+  } finally {
+    smartCommitRunning.value = false; loading.value = false;
+  }
+  await runSmartCommit();
+}
+async function runSmartCommit(strategy: "ai" | "local" | "remote" = "ai") {
+  const retry = retryRemote.value;
+  if (!retry || selected.value?.path !== retry.path || loading.value) return;
+  const { path, expectedState: localExpectedState, pushOnly } = retry;
+  loading.value = true; smartCommitRunning.value = true; error.value = ""; message.value = "";
+  let currentStep = 3;
+  let failure = "";
+  try {
+    await waitForRemote(path);
+    if (!pushOnly) {
+      setSmartCommitStep(3, "running");
+      const fetched = await fetchGitRepository(path);
+      if (selected.value?.path !== path) return;
+      recordGitOperation("智能提交 · 更新远程", "success", fetched.message, fetched.output);
+      setSmartCommitStep(3, "done", fetched.message);
+      currentStep = 4; setSmartCommitStep(4, "running");
+      const syncResult = await smartSyncGitRepository(path, [], strategy, (progress) => {
+        if (progress.phase === "merge") currentStep = 5;
+        if (progress.phase === "commit" || progress.phase === "restore") currentStep = 6;
+        setSmartCommitStep(currentStep, "running", progress.detail);
+      }, localExpectedState);
+      if (selected.value?.path !== path) return;
+      if (syncResult.conflict) {
+        setSmartCommitStep(4, "done", "检测到远程冲突");
+        setSmartCommitStep(5, "waiting", syncResult.message);
+        smartConflict.value = { path, files: [], expectedState: syncResult.expectedState, conflict: syncResult.conflict };
+        retryRemote.value = { path, expectedState: syncResult.expectedState, pushOnly: false };
+        recordGitOperation("智能提交 · 冲突待处理", "error", syncResult.message, syncResult.output);
+        return;
+      }
+      smartConflict.value = null;
+      recordGitOperation("智能提交 · 拉取与合并", "success", syncResult.message, syncResult.output);
+      setSmartCommitStep(4, "done", syncResult.message);
+      setSmartCommitStep(5, "done", syncResult.conflictsResolved ? "冲突已自动处理" : "无冲突，无需 AI 合并");
+      setSmartCommitStep(6, "done", syncResult.expectedState.split(":")[0] === localExpectedState.split(":")[0] ? "无需新增合并提交" : "已同步远程提交");
+      if (!syncResult.expectedState || syncResult.stagedFiles.length) throw new Error("同步后暂存状态异常，已停止推送。");
+      retryRemote.value = { path, expectedState: syncResult.expectedState, pushOnly: true };
+    } else {
+      for (const i of [3,4,5,6]) if (smartCommitSteps.value[i]?.status !== "done") setSmartCommitStep(i, "done", "保留其他暂存内容，跳过拉取与合并");
+    }
     currentStep = 7; setSmartCommitStep(7, "running");
-    const pushed = await pushGitRepository(path, syncResult.expectedState);
+    const pushed = await pushGitRepository(path, retryRemote.value!.expectedState);
+    if (selected.value?.path !== path) return;
     recordGitOperation("智能提交 · 推送远程", "success", pushed.message, pushed.output);
     setSmartCommitStep(7, "done", pushed.message);
     message.value = "智能提交完成，已推送远程。";
-    manualCommitMessage.value = "";
+    retryRemote.value = null;
     postCommitPrompt.value = null;
   } catch (cause) {
-    const failure = String(cause);
+    if (selected.value?.path !== path) return;
+    failure = `本地已提交，“${smartCommitSteps.value[currentStep]?.label}”未完成：${publicError(String(cause))}`;
     setSmartCommitStep(currentStep, "failed", failure);
-    error.value = `智能提交在“${smartCommitSteps.value[currentStep]?.label || "执行"}”失败：${failure}`;
-    recordGitOperation(`智能提交 · ${smartCommitSteps.value[currentStep]?.label || "执行"}`, "error", "智能提交失败", failure);
-    try {
-      await loadGitStatus(path);
-      selectedStageFiles.value = files.filter((file) => gitStatus.value?.changedFiles.some((changed) => changed.path === file));
-    } catch { /* 保留原始错误，刷新失败不覆盖失败节点。 */ }
+    recordGitOperation("智能提交 · 远程同步", "error", "保留本地提交", failure);
   } finally {
-    const operationError = error.value;
-    try { await refreshSelected(); }
-    catch { /* 刷新失败不改变提交/推送结果，也不覆盖原始错误。 */ }
+    try { if (selected.value?.path === path) await refreshSelected(); }
     finally {
-      if (operationError) error.value = operationError;
+      if (failure) error.value = failure;
       loading.value = false; smartCommitRunning.value = false;
     }
   }
 }
 async function pushAfterCommit() {
   if (!selected.value) return;
+  if (retryRemote.value) { await runSmartCommit(); return; }
   const result = await runGitAction("推送提交", () => pushGitRepository(selected.value!.path));
   if (result) postCommitPrompt.value = null;
 }
@@ -941,6 +1134,7 @@ onMounted(async () => {
   }, 2000);
 });
 onBeforeUnmount(() => {
+  closeAsset();
   if (runtimeTimer) window.clearInterval(runtimeTimer);
   if (feedbackTimer) window.clearTimeout(feedbackTimer);
 });
@@ -949,7 +1143,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="view projects-view">
     <header class="page-header project-page-header"><div><h1>项目资产</h1></div><div class="project-header-actions"><button class="button secondary" @click="showHiddenList = true">隐藏列表 {{ hiddenAssets.length }}</button><RouterLink class="button secondary link-button" to="/project-mapping">项目映射</RouterLink><button class="button secondary" @click="openScanConfiguration">扫描设置</button><button class="button primary" :disabled="loading" @click="scan">{{ loading ? "处理中…" : "↻ 重新扫描" }}</button></div></header>
-    <div v-if="(error || message) && (!selected || activeTab !== 'git')" class="scan-message" :class="{ error: Boolean(error) }">{{ error || message }}</div>
+    <OperationNotice v-if="!selected || activeTab !== 'git'" v-model:error="error" v-model:message="message" :retry="load" :busy="loading" />
     <section class="asset-metrics"><article class="panel running"><small>工作台运行中</small><b>{{ runningProcesses.length }}</b></article><article class="panel warning"><small>需要处理</small><b>{{ attentionCount }}</b><span>修改、落后或运行异常</span></article><article class="panel"><small>有未提交修改</small><b>{{ dirtyCount }}</b></article><article class="panel failed"><small>健康检查失败</small><b>{{ failedCount }}</b><span>目录或 Git 读取失败</span></article></section>
     <section class="panel asset-workspace">
       <nav class="project-view-tabs"><button :class="{ active: viewMode === 'recent' }" @click="viewMode = 'recent'">最近使用</button><button :class="{ active: viewMode === 'active' }" @click="viewMode = 'active'">正在开发</button><button :class="{ active: viewMode === 'attention' }" @click="viewMode = 'attention'">需要处理</button><button :class="{ active: viewMode === 'stale' }" @click="viewMode = 'stale'">长期未维护</button></nav>
@@ -1016,22 +1210,39 @@ onBeforeUnmount(() => {
       </div>
       <footer><button class="button secondary" :disabled="resolvingConflict" @click="closePullConflict">暂不处理</button></footer>
     </section></div>
-    <div v-if="selected" class="activity-backdrop" @click.self="selected = null"><aside class="asset-drawer panel">
-      <header><div class="drawer-project-title"><h2>{{ selected.name }}</h2><p>{{ selected.path }}</p></div><div class="drawer-header-actions"><button class="drawer-action-button primary" :class="{ stop: isProjectRunning(selected.path) }" :disabled="Boolean(startingPath)" @click="toggleProjectProcess(selected)">{{ startingPath === selected.path ? (isProjectRunning(selected.path) ? "停止中…" : "启动中…") : (isProjectRunning(selected.path) ? "■ 停止" : "▶ 运行") }}</button><button class="drawer-action-button" @click="router.push({path:'/api-docs',query:{projectPath:selected!.path}})">接口文档</button><button class="drawer-action-button" @click="activeTab = 'overview'; editing = true">编辑</button><button class="drawer-action-button" :class="{ active: selected.isPinned }" @click="togglePin(selected)">{{ selected.isPinned ? "★ 已置顶" : "☆ 置顶" }}</button><button class="drawer-action-button" @click="toggleHidden(selected, true)">隐藏</button><button class="drawer-action-button close" title="关闭" @click="selected = null">×</button></div></header>
-      <div class="asset-status-strip"><span class="runtime-pill" :class="runtimeClass(selectedRuntime?.status)">{{ runtimeLabel(selectedRuntime?.status) }}</span><span class="health-pill" :class="healthClass(selected.healthLevel)">健康：{{ selected.healthLevel }}</span><span>分支 {{ gitStatus?.currentBranch || selected.defaultBranch || "无分支" }}</span><span>{{ gitStatus?.changedFiles.length || selected.changedFileCount }} 个文件有修改</span><span v-if="selected.behindCount">落后 {{ selected.behindCount }}</span></div>
-      <nav class="asset-tabs"><button :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'">项目说明</button><button :class="{ active: activeTab === 'relations' }" @click="activeTab = 'relations'">关联中心 {{ details.associations.length }}</button><button :class="{ active: activeTab === 'git' }" :disabled="autoFetchingRemote" @click="openGitOperations">{{ autoFetchingRemote ? "更新远程中…" : "Git 操作" }}</button></nav>
-      <div v-if="activeTab === 'git' && (error || message)" class="drawer-git-feedback" :class="{ error: Boolean(error) }" role="status"><b>{{ error ? "Git 操作失败" : "Git 操作完成" }}</b><span>{{ error || message }}</span><button class="text-button" @click="error = ''; message = ''">关闭</button></div>
+    <div v-if="selected" class="activity-backdrop" @click.self="closeAsset"><aside class="asset-drawer panel">
+      <header><div class="drawer-project-title"><h2>{{ selected.name }}</h2><p>{{ selected.path }}</p></div><div class="drawer-header-actions"><button class="drawer-action-button primary" :class="{ stop: isProjectRunning(selected.path) }" :disabled="Boolean(startingPath)" @click="toggleProjectProcess(selected)">{{ startingPath === selected.path ? (isProjectRunning(selected.path) ? "停止中…" : "启动中…") : (isProjectRunning(selected.path) ? "■ 停止" : "▶ 运行") }}</button><button class="drawer-action-button" @click="router.push({path:'/api-docs',query:{projectPath:selected!.path}})">接口文档</button><button class="drawer-action-button" @click="activeTab = 'overview'; editing = true">编辑</button><button class="drawer-action-button" :class="{ active: selected.isPinned }" @click="togglePin(selected)">{{ selected.isPinned ? "★ 已置顶" : "☆ 置顶" }}</button><button class="drawer-action-button" @click="toggleHidden(selected, true)">隐藏</button><button class="drawer-action-button close" title="关闭" @click="closeAsset">×</button></div></header>
+      <div class="asset-status-strip"><span class="runtime-pill" :class="runtimeClass(selectedRuntime?.status)">{{ runtimeLabel(selectedRuntime?.status) }}</span><span class="health-pill" :class="healthClass(selected.healthLevel)">健康：{{ selected.healthLevel }}</span><span>分支 {{ gitStatus?.currentBranch || selected.defaultBranch || "无分支" }}</span><span>{{ gitStatus?.changedFiles.length ?? selected.changedFileCount }} 个文件有修改</span><span v-if="gitStatus?.behind ?? selected.behindCount">落后 {{ gitStatus?.behind ?? selected.behindCount }}</span></div>
+      <nav class="asset-tabs"><button :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'">项目概览</button><button :class="{ active: activeTab === 'relations' }" @click="activeTab = 'relations'">关联中心 {{ details.associations.length }}</button><button :class="{ active: activeTab === 'git' }" @click="openGitOperations">{{ autoFetchingRemote ? "Git · 刷新中…" : "Git 操作" }}</button></nav>
+      <div v-if="error || message" class="drawer-git-feedback" :class="{ error: Boolean(error) }" role="status"><b>{{ error ? (activeTab === 'git' ? "Git 操作失败" : "操作失败") : "操作完成" }}</b><span>{{ publicError(error || message) }}</span><div><button v-if="error && activeTab==='git'" class="text-button" @click="retryGitStatus(selected.path)">重试读取</button><button v-if="error" class="text-button" @click="copyGitError">{{ copiedError || '复制原因' }}</button><button class="text-button" @click="error = ''; message = ''">关闭</button></div></div>
       <template v-if="activeTab === 'overview'">
-        <template v-if="!editing"><section class="runtime-console"><header><div><h3>运行状态</h3><p>后台运行</p></div><i class="runtime-pill large" :class="runtimeClass(selectedRuntime?.status)">{{ runtimeLabel(selectedRuntime?.status) }}</i></header><div class="runtime-metrics"><article><small>启动时间</small><b>{{ formatTime(selectedRuntime?.startedAt) }}</b></article><article><small>已运行</small><b>{{ isProjectRunning(selected.path) ? runtimeDuration(selectedRuntime?.startedAt) : "—" }}</b></article><article><small>进程号</small><b>{{ selectedRuntime?.processId || "—" }}</b></article></div><div v-if="selectedRuntime?.localUrl" class="runtime-url"><code>{{ selectedRuntime.localUrl }}</code><button class="button primary small" @click="openRuntimeUrl(selectedRuntime.localUrl)">打开本地页面</button></div><p v-if="selectedRuntime?.errorMessage" class="runtime-error">{{ selectedRuntime.errorMessage }}</p><div class="runtime-log"><header><b>最近日志</b><div><button class="text-button" :disabled="!selectedRuntime?.logExcerpt" @click="copyRuntimeLog">复制日志</button><small v-if="selectedRuntime?.logPath">{{ selectedRuntime.logPath }}</small></div></header><pre>{{ selectedRuntime?.logExcerpt || "启动项目后，编译输出会显示在这里。" }}</pre></div></section><section class="continue-card"><div><small>建议下一步</small><b>{{ selected.nextAction }}</b><p>{{ details.nextAction }}</p></div><button class="button primary" @click="continueWork">继续工作</button></section><section class="asset-overview"><header><h3>项目说明</h3></header><dl><div><dt>分类</dt><dd>{{ selected.category }}</dd></div><div><dt>用途</dt><dd>{{ selected.purpose || "尚未填写项目用途" }}</dd></div><div><dt>技术栈</dt><dd>{{ selected.technologyStack || "首次启动时自动识别" }}</dd></div><div><dt>主要模块</dt><dd>{{ selected.mainModules || "尚未整理主要模块" }}</dd></div></dl></section><details class="asset-commands"><summary><span>运行配置</span><small>{{ selected.startCommand || "首次启动时自动识别" }}</small></summary><div v-for="[label, value] in [['安装', selected.installCommand], ['启动', selected.startCommand], ['测试', selected.testCommand], ['构建', selected.buildCommand]]" :key="label"><span>{{ label }}</span><code>{{ value || "未配置" }}</code></div><small>来源：{{ selected.commandSource || "尚未识别" }}。工作台不会从 README 任意执行命令。</small></details></template>
+        <template v-if="!editing">
+          <ProjectWorkspace :asset="selected" :details="details" :opening="Boolean(openingProjectPath)"
+            :behind="gitStatus?.behind ?? selected.behindCount" @editor="openProjectInEditor(selected!)" @git="openGitOperations" />
+          <section class="runtime-console"><header><div><h3>运行状态</h3><p>后台运行</p></div><i class="runtime-pill large" :class="runtimeClass(selectedRuntime?.status)">{{ runtimeLabel(selectedRuntime?.status) }}</i></header><div class="runtime-metrics"><article><small>启动时间</small><b>{{ formatTime(selectedRuntime?.startedAt) }}</b></article><article><small>已运行</small><b>{{ isProjectRunning(selected.path) ? runtimeDuration(selectedRuntime?.startedAt) : "—" }}</b></article><article><small>进程号</small><b>{{ selectedRuntime?.processId || "—" }}</b></article></div><div v-if="selectedRuntime?.localUrl" class="runtime-url"><code>{{ selectedRuntime.localUrl }}</code><button class="button primary small" @click="openRuntimeUrl(selectedRuntime.localUrl)">打开本地页面</button></div><p v-if="selectedRuntime?.errorMessage" class="runtime-error">{{ selectedRuntime.errorMessage }}</p><div class="runtime-log"><header><b>最近日志</b><div><button class="text-button" :disabled="!selectedRuntime?.logExcerpt" @click="copyRuntimeLog">复制日志</button><small v-if="selectedRuntime?.logPath">{{ selectedRuntime.logPath }}</small></div></header><pre>{{ selectedRuntime?.logExcerpt || "启动项目后，编译输出会显示在这里。" }}</pre></div></section><section class="asset-overview"><header><h3>项目说明</h3></header><dl><div><dt>分类</dt><dd>{{ selected.category }}</dd></div><div><dt>用途</dt><dd>{{ selected.purpose || "尚未填写项目用途" }}</dd></div><div><dt>技术栈</dt><dd>{{ selected.technologyStack || "首次启动时自动识别" }}</dd></div><div><dt>主要模块</dt><dd>{{ selected.mainModules || "尚未整理主要模块" }}</dd></div></dl></section><details class="asset-commands"><summary><span>运行配置</span><small>{{ selected.startCommand || "首次启动时自动识别" }}</small></summary><div v-for="[label, value] in [['安装', selected.installCommand], ['启动', selected.startCommand], ['测试', selected.testCommand], ['构建', selected.buildCommand]]" :key="label"><span>{{ label }}</span><code>{{ value || "未配置" }}</code></div><small>来源：{{ selected.commandSource || "尚未识别" }}。工作台不会从 README 任意执行命令。</small></details></template>
         <form v-else class="asset-form" @submit.prevent="save"><h3>编辑项目资料</h3><label>项目分类<input v-model="form.category" placeholder="例如：业务系统 / 工具 / 视频工程"></label><label>项目用途<textarea v-model="form.purpose" rows="3" placeholder="一句话说明这个项目解决什么问题"></textarea></label><details class="asset-form-advanced"><summary>高级资料与运行命令</summary><label>技术栈<input v-model="form.technologyStack" placeholder="例如：Vue 3 / Vite / Element Plus"></label><label>主要模块<textarea v-model="form.mainModules" rows="2" placeholder="用逗号分隔主要功能模块"></textarea></label><div class="form-grid"><label>安装命令<input v-model="form.installCommand"></label><label>启动命令<input v-model="form.startCommand" placeholder="留空时启动会自动识别"></label><label>测试命令<input v-model="form.testCommand"></label><label>构建命令<input v-model="form.buildCommand"></label></div><label>命令来源<input v-model="form.commandSource" placeholder="例如：package.json scripts（已核对）"></label></details><footer><button type="button" class="button secondary" @click="editing = false">取消</button><button class="button primary" :disabled="loading">保存资料</button></footer></form>
         <section class="asset-related"><div><h3>最近 Codex 任务</h3><button v-for="item in details.conversations.slice(0, 5)" :key="item.id" @click="router.push({ path: '/tokens', query: { conversation: item.id } })"><span><b>{{ item.title }}</b><small>{{ item.updatedAt.slice(0, 10) }}</small></span><em>继续 →</em></button><p v-if="!details.conversations.length">暂无直接关联任务。</p></div><div><h3>最近 Git 提交</h3><article v-for="item in details.commits.slice(0, 5)" :key="item.hash"><code>{{ item.hash.slice(0, 7) }}</code><span><b>{{ item.subject }}</b><small>{{ item.committedAt.slice(0, 10) }}</small></span></article><p v-if="!details.commits.length">暂无可读取提交。</p></div></section>
       </template>
       <template v-else-if="activeTab === 'git'">
         <section v-if="smartCommitSteps.length" class="smart-commit-progress" :class="{ failed: smartCommitSteps.some((step) => step.status === 'failed'), completed: smartCommitSteps.every((step) => step.status === 'done') }" aria-live="polite">
-          <header><div><small>SMART COMMIT</small><h3>{{ smartCommitRunning ? "智能提交正在执行" : smartConflict ? "冲突未解决，自动提交已停止" : smartCommitSteps.every((step) => step.status === 'done') ? "智能提交已完成" : "智能提交已停止" }}</h3></div><b>{{ smartCommitProgress }}%</b></header>
+          <header><div><small>SMART COMMIT</small><h3>{{ smartCommitRunning ? "智能提交正在执行" : smartReview ? "核对提交内容" : smartConflict ? "冲突未解决，自动提交已停止" : smartCommitSteps.every((step) => step.status === 'done') ? "智能提交已完成" : "智能提交已停止" }}</h3></div><b>{{ smartCommitProgress }}%</b></header>
           <div class="smart-commit-progress-bar"><i :style="{ width: `${smartCommitProgress}%` }"></i></div>
           <ol><li v-for="step in smartCommitSteps" :key="step.id" :class="step.status"><i>{{ step.status === 'done' ? '✓' : step.status === 'failed' ? '×' : step.status === 'running' ? '●' : '' }}</i><div><b>{{ step.label }}</b><span v-if="step.detail">{{ step.detail }}</span></div></li></ol>
-          <details v-if="smartCommitMessage" class="smart-commit-message"><summary>查看完整提交信息</summary><pre>{{ smartCommitMessage }}</pre></details>
+          <div v-if="smartReview" ref="smartReviewPanel" class="smart-commit-review">
+            <b>{{ smartReview.files.length }} 个已暂存文件 · {{ gitStatus?.currentBranch }}</b>
+            <details><summary>查看本次提交范围</summary><code v-for="file in smartReview.files" :key="file">{{ file }}</code></details>
+            <span v-if="smartReview.plan.generationWarning" class="commit-notice">{{ smartReview.plan.generationWarning }}</span>
+            <span v-if="smartReview.plan.excludedFiles.length" class="commit-notice">以下文件仍会提交，仅跳过 AI 内容分析，请确认无敏感信息：{{ smartReview.plan.excludedFiles.join("、") }}</span>
+            <textarea v-model="smartCommitMessage" :disabled="loading" rows="5" aria-label="核对智能提交信息"></textarea>
+            <small v-if="smartReview.subset">将保留未选择的暂存文件。选择推送时跳过自动拉取和合并，如远程领先需另行同步。</small>
+            <small v-else-if="gitStatus?.remoteUrl">选择同步并推送时，会更新远程，按需拉取并尝试 AI 合并冲突。只提交到本地不会推送。</small>
+            <div class="review-actions">
+              <button class="button secondary" :disabled="loading" @click="cancelSmartReview">返回编辑</button>
+              <button class="button primary confirm-local" :disabled="loading || !smartCommitMessage.trim()" @click="confirmSmartCommit(false)">仅提交到本地</button>
+              <button v-if="gitStatus?.remoteUrl" class="button secondary confirm-sync" :disabled="loading || !smartCommitMessage.trim()" @click="confirmSmartCommit(true)">{{ smartReview.subset ? "确认提交并推送" : "确认提交、同步并推送" }}</button>
+            </div>
+          </div>
+          <details v-else-if="smartCommitMessage" class="smart-commit-message"><summary>查看完整提交信息</summary><pre>{{ smartCommitMessage }}</pre></details>
         </section>
         <section v-if="smartConflict" class="git-safety-panel smart-conflict-choice">
           <h3>{{ smartConflict.conflict.phase === 'restore' ? '恢复本地修改时发生冲突' : '同步远程时发生冲突' }}</h3>
@@ -1047,29 +1258,41 @@ onBeforeUnmount(() => {
           <small v-if="smartConflict.conflict.aiBlockedFiles.length">不能使用 AI 的文件：{{ smartConflict.conflict.aiBlockedFiles.join('、') }}</small>
         </section>
         <section v-if="gitStatus" class="git-dashboard">
-          <header><div><h3>仓库状态</h3><p>{{ gitStatus.remoteUrl || "未配置 origin 远程仓库" }}</p></div><button class="button secondary small" :disabled="loading" @click="loadGitStatus(selected.path)">刷新状态</button></header>
+          <header><div><h3>仓库状态</h3><p>{{ gitStatus.remoteUrl || "未配置 origin 远程仓库" }}</p></div><button class="button secondary small" :disabled="loading" @click="retryGitStatus(selected.path)">刷新状态</button></header>
           <div class="git-metrics"><article><small>当前分支</small><b>{{ gitStatus.currentBranch }}</b></article><article><small>上游分支</small><b>{{ gitStatus.upstream || "未关联" }}</b></article><article><small>领先 / 落后</small><b>{{ gitStatus.ahead }} / {{ gitStatus.behind }}</b></article><article><small>工作区</small><b>{{ gitStatus.changedFiles.length }} 个文件</b></article></div>
           <div class="git-remote-actions">
-            <button class="button secondary" :disabled="loading || smartCommitRunning || !selectedStageableFiles.length" :title="selectedStageableFiles.length ? `将 ${selectedStageableFiles.length} 个文件加入暂存区` : '请先选择含未暂存修改的文件'" @click="stageSelectedFiles">添加选中文件<span v-if="selectedStageableFiles.length">（{{ selectedStageableFiles.length }}）</span></button>
+            <button class="button secondary" :disabled="loading || !!smartReview || smartCommitRunning || !selectedStageableFiles.length" :title="selectedStageableFiles.length ? `将 ${selectedStageableFiles.length} 个文件加入暂存区` : '请先选择含未暂存修改的文件'" @click="stageSelectedFiles">添加选中文件<span v-if="selectedStageableFiles.length">（{{ selectedStageableFiles.length }}）</span></button>
             <button class="button secondary" :disabled="loading || autoFetchingRemote || !gitStatus.remoteUrl" @click="runGitAction('更新远程', () => fetchGitRepository(selected!.path))">{{ autoFetchingRemote ? "更新中…" : "更新远程" }}</button>
-            <button class="button danger-button" :disabled="loading || smartCommitRunning || !selectedStageFiles.length || gitStatus.mergeInProgress" :title="gitStatus.mergeInProgress ? '合并期间不能放弃文件修改' : selectedStageFiles.length ? `放弃 ${selectedStageFiles.length} 个文件的全部本地修改` : '请先选择要还原的文件'" @click="discardConfirmationOpen = true">还原（放弃更改）</button>
-            <button class="button secondary" :class="{ 'remote-update-available': gitStatus.behind > 0 }" :disabled="loading || !gitStatus.remoteUrl" :title="gitStatus.behind > 0 ? `远程有 ${gitStatus.behind} 个新提交` : '当前没有可拉取的新代码'" @click="pullRepository">{{ gitStatus.behind > 0 ? `拉取代码（${gitStatus.behind}）` : "拉取代码" }}</button>
+            <button class="button danger-button" :disabled="loading || !!smartReview || smartCommitRunning || !selectedStageFiles.length || gitStatus.mergeInProgress" :title="gitStatus.mergeInProgress ? '合并期间不能放弃文件修改' : selectedStageFiles.length ? `放弃 ${selectedStageFiles.length} 个文件的全部本地修改` : '请先选择要还原的文件'" @click="discardConfirmationOpen = true">还原（放弃更改）</button>
+            <button class="button secondary" :class="{ 'remote-update-available': gitStatus.behind > 0 }" :disabled="loading || !!smartReview || !gitStatus.remoteUrl" :title="gitStatus.behind > 0 ? `远程有 ${gitStatus.behind} 个新提交` : '当前没有可拉取的新代码'" @click="pullRepository">{{ gitStatus.behind > 0 ? `拉取代码（${gitStatus.behind}）` : "拉取代码" }}</button>
             <button class="button primary" :disabled="loading || !canPush" :title="canPush ? (gitStatus.upstream ? `有 ${gitStatus.ahead} 个提交待推送` : '首次推送并建立上游分支') : '当前没有待推送提交'" @click="pushAfterCommit">推送</button>
-            <button class="button smart-commit-button" :disabled="!canSmartCommit" :title="smartCommitBlockedReason || `智能提交 ${selectedStageFiles.length} 个文件`" @click="runSmartCommit()">{{ smartCommitRunning ? "智能提交中…" : "智能提交" }}</button>
+            <button class="button smart-commit-button" :disabled="!canSmartCommit" :title="smartCommitBlockedReason || `智能提交 ${selectedStageFiles.length} 个文件`" @click="prepareSmartCommit">{{ smartCommitRunning ? "智能提交中…" : smartAdds ? "智能提交 · 暂存并预览" : "智能提交" }}</button>
           </div>
           <div v-if="discardConfirmationOpen" class="discard-confirmation" role="alert"><div><b>确认放弃 {{ selectedStageFiles.length }} 个文件的修改？</b><span>这会同时清除所选文件的已暂存和未暂存内容，新文件会被删除，操作无法撤销。</span></div><button class="button secondary small" @click="discardConfirmationOpen = false">取消</button><button class="button danger-button small" @click="discardSelectedFiles">确认放弃</button></div>
-          <small class="git-action-help" title="仅提交选中文件：更新远程 → 生成信息 → 本地提交 → 拉取 → AI 合并冲突 → 合并提交 → 推送；失败时停止。">智能提交先提交本地修改，再拉取合并并推送，无需再次确认</small>
+          <small class="git-action-help">{{ smartCommitBlockedReason || (smartAdds ? "智能提交将暂存选中且尚未暂存的文件，已部分暂存的文件保持原样。" : "智能提交会生成可编辑的建议，确认前不会提交或推送。") }}</small>
+          <small v-if="partialSelection" class="commit-notice">部分暂存的文件仅提交已暂存内容。“添加选中文件”会把剩余修改也暂存。</small>
+          <details v-if="unresolved.length" open class="commit-notice"><summary>有 {{ unresolved.length }} 个冲突文件，请先处理冲突并暂存</summary>
+            <button v-for="file in unresolved" :key="file.path" class="text-button" @click="previewFileDiff(file)">{{ file.path }} · 查看差异</button>
+          </details>
           <small v-if="remoteRefreshNote" class="remote-refresh-note" :class="{ updates: gitStatus.behind > 0 }">{{ remoteRefreshNote }}</small>
           <details v-if="gitStatus.changedFiles.length" class="git-changed-files" open>
             <summary>查看 {{ gitStatus.changedFiles.length }} 个变更文件</summary>
-            <label class="git-stage-select-all"><input type="checkbox" :checked="allChangedFilesSelected" @change="toggleAllChangedFiles">全选变更文件<span>已选择 {{ selectedStageFiles.length }} 个</span></label>
-            <div v-for="file in gitStatus.changedFiles" :key="`${file.indexStatus}${file.worktreeStatus}:${file.path}`" class="git-changed-file-entry">
+            <label class="git-stage-select-all"><input type="checkbox" :disabled="loading || !!smartReview" :checked="allChangedFilesSelected" @change="toggleAllChangedFiles">全选变更文件<span>已选择 {{ selectedStageFiles.length }} 个</span></label>
+            <template v-for="group in changeGroups" :key="group.title">
+              <label class="git-stage-group">
+                <input type="checkbox" :aria-label="'全选' + group.title" :disabled="loading || !!smartReview"
+                  :checked="group.files.every(file => selectedStageFiles.includes(file.path))"
+                  :indeterminate="group.files.some(file => selectedStageFiles.includes(file.path)) && group.files.some(file => !selectedStageFiles.includes(file.path))"
+                  @change="selectGroup(group.files, ($event.target as HTMLInputElement).checked)">
+                {{ group.title }}（{{ group.files.length }}）
+              </label>
+            <div v-for="file in group.files" :key="`${file.indexStatus}${file.worktreeStatus}:${file.path}`" class="git-changed-file-entry">
               <article>
-                <input v-model="selectedStageFiles" type="checkbox" :value="file.path" :aria-label="`选择 ${file.path}`">
+                <input v-model="selectedStageFiles" :disabled="loading || !!smartReview" type="checkbox" :value="file.path" :aria-label="`选择 ${file.path}`">
                 <i>{{ file.label }}</i>
                 <code>{{ file.path }}</code>
                 <em :class="{ staged: hasStagedFile(file) }">{{ stageFileLabel(file) }}</em>
-                <span class="git-file-actions"><button class="text-button" :disabled="isDiffLoading(file.path)" @click="previewFileDiff(file)">{{ isDiffLoading(file.path) ? "读取中…" : fileDiffs[file.path] ? "收起差异" : "查看差异" }}</button><button v-if="hasStagedFile(file)" class="text-button" :disabled="loading || smartCommitRunning" @click="unstageFile(file)">移出暂存区</button></span>
+                <span class="git-file-actions"><button class="text-button" :disabled="isDiffLoading(file.path)" @click="previewFileDiff(file)">{{ isDiffLoading(file.path) ? "读取中…" : fileDiffs[file.path] ? "收起差异" : "查看差异" }}</button><button v-if="hasStagedFile(file)" class="text-button" :disabled="loading || !!smartReview || smartCommitRunning" @click="unstageFile(file)">移出暂存区</button></span>
               </article>
               <section v-if="fileDiffs[file.path]" class="git-diff-preview">
                 <header><div><h4>文件差异</h4><code>{{ file.path }}</code></div><div class="diff-summary"><span class="addition">新增 {{ fileDiffs[file.path].additions }}</span><span class="modification">修改 {{ fileDiffs[file.path].modifications }}</span><span class="deletion">删除 {{ fileDiffs[file.path].deletions }}</span></div></header>
@@ -1079,16 +1302,24 @@ onBeforeUnmount(() => {
                 <p v-if="!fileDiffs[file.path].stagedDiff && !fileDiffs[file.path].unstagedDiff" class="git-empty">当前文件没有可显示的文本差异。</p>
               </section>
             </div>
+            </template>
           </details>
         </section>
-        <section class="commit-plan">
-          <header><div><h3>提交修改</h3><p>{{ commitGroupingMode === "single" ? "可直接输入提交信息；AI 只追加建议，不覆盖已有内容" : "AI 按功能生成分组，提交前仍可逐组编辑" }}</p></div><div class="commit-plan-actions"><div class="commit-grouping-switch" role="group" aria-label="提交分组方式"><button :class="{ active: commitGroupingMode === 'single' }" @click="commitGroupingMode = 'single'">全部合成一次</button><button :class="{ active: commitGroupingMode === 'feature' }" @click="commitGroupingMode = 'feature'">按功能关联分组</button></div><button class="button secondary" :disabled="loading || !stagedFiles.length" @click="planCommit">{{ loading ? "AI 分析中…" : commitGroupingMode === "single" ? "AI 追加提交信息" : details.commitPlan ? "重新生成" : "AI 生成提交建议" }}</button></div></header>
+        <section v-show="!smartReview" class="commit-plan">
+          <header><div><h3>提交修改</h3><p>{{ commitGroupingMode === "single" ? "可直接输入提交信息；AI 只追加建议，不覆盖已有内容" : "AI 按功能生成分组，提交前仍可逐组编辑" }}</p></div><div class="commit-plan-actions"><div class="commit-grouping-switch" role="group" aria-label="提交分组方式"><button :class="{ active: commitGroupingMode === 'single' }" @click="commitGroupingMode = 'single'">全部合成一次</button><button :class="{ active: commitGroupingMode === 'feature' }" @click="commitGroupingMode = 'feature'">按功能关联分组</button></div><button class="button secondary" :disabled="loading || !!unresolved.length || !commitFilesInScope.length" @click="planCommit">{{ aiGenerating ? "AI 分析中…" : commitGroupingMode === "single" ? "AI 追加提交信息" : details.commitPlan ? "重新生成" : "AI 生成提交建议" }}</button></div></header>
           <p v-if="!gitStatus?.hasUncommittedChanges" class="git-empty">当前工作区干净，没有可提交修改。</p>
-          <div v-else-if="commitGroupingMode === 'single'" class="manual-commit-editor"><textarea v-model="manualCommitMessage" rows="5" :disabled="loading || !stagedFiles.length" aria-label="手动提交信息" placeholder="例如：feat(projects): 优化项目资产提交操作&#10;&#10;- 支持手动输入提交信息"></textarea><div><small>{{ stagedFiles.length ? `将提交暂存区中的 ${stagedFiles.length} 个文件` : "请先在上方将需要提交的文件添加到暂存区" }}</small><button class="button primary" :disabled="loading || !stagedFiles.length || !manualCommitMessage.trim()" @click="commitManualMessage">{{ loading ? "提交中…" : "提交暂存修改" }}</button></div></div>
+          <div v-else-if="commitGroupingMode === 'single'" class="manual-commit-editor">
+            <textarea v-model="manualCommitMessage" rows="5" :disabled="loading" aria-label="手动提交信息" placeholder="例如：feat(projects): 优化项目资产提交操作&#10;&#10;- 支持手动输入提交信息"></textarea>
+            <div v-if="manualCommitMessage.trim() && !commitFormatOk(manualCommitMessage)" class="commit-notice"><small>建议使用“类型(范围): 描述”，也可以保留原文。</small><button class="text-button" :disabled="loading" @click="manualCommitMessage = formatMessage(manualCommitMessage)">一键规范化</button></div>
+            <div>
+              <small>{{ commitFilesInScope.length ? `本次 ${commitFilesInScope.length} 项 · 暂存区共 ${stagedFiles.length} 项 · 未暂存内容不参与` : "请选择已暂存文件，或先将需要提交的文件添加到暂存区" }}</small>
+              <button class="button primary" :disabled="loading || !!unresolved.length || gitStatus?.mergeInProgress || !commitFilesInScope.length || !manualCommitMessage.trim()" @click="commitManualMessage">{{ loading ? "处理中…" : `提交${selectedStageFiles.length ? '选中' : '全部'}暂存修改（${commitFilesInScope.length}）` }}</button>
+            </div>
+          </div>
           <p v-if="commitGroupingMode === 'feature' && gitStatus?.hasUncommittedChanges && details.commitPlan?.groupingMode !== 'feature'" class="git-empty">请先使用 AI 生成按功能关联的提交分组。</p>
-          <div v-if="details.commitPlan && details.commitPlan.groupingMode === commitGroupingMode && gitStatus?.hasUncommittedChanges" class="commit-plan-summary"><div class="commit-plan-meta"><span>风险 {{ details.commitPlan.riskLevel }}</span><span>{{ details.commitPlan.generator === "deepseek" ? "AI 生成" : "系统规则生成" }}</span><span>{{ details.commitPlan.groupingMode === "single" ? "全部合成一次" : "按功能关联分组" }}</span></div><p>{{ details.commitPlan.summary }}</p><p v-if="details.commitPlan.generationWarning" class="commit-generation-warning">{{ details.commitPlan.generationWarning }}</p><details v-if="details.commitPlan.excludedFiles.length" class="commit-excluded-files"><summary>{{ details.commitPlan.excludedFiles.length }} 个文件可能含敏感信息、二进制或生成内容：仍会提交，仅跳过 AI 内容分析</summary><p v-for="file in details.commitPlan.excludedFiles" :key="file">{{ file }}</p></details><template v-if="details.commitPlan.groupingMode === 'feature'"><article v-for="group in details.commitPlan.groups" :key="group.id"><div class="commit-group-title"><b>{{ group.title }}</b><i :class="{ committed: group.status === 'committed' }">{{ group.status === "committed" ? "已提交" : `${group.files.length} 个文件` }}</i></div><textarea v-model="commitMessages[group.id]" rows="4" :disabled="group.status === 'committed'" aria-label="提交信息和修改明细" placeholder="第一行填写提交标题；后续行可列出修改"></textarea><small>{{ group.riskNotes }}</small><details><summary>查看文件</summary><p v-for="file in group.files" :key="file">{{ file }}</p></details><button class="button primary small" :disabled="loading || group.status === 'committed'" @click="commitGroup(group.id, group.files)">提交本组</button></article></template></div>
+          <div v-if="details.commitPlan && details.commitPlan.groupingMode === commitGroupingMode && gitStatus?.hasUncommittedChanges" class="commit-plan-summary"><div class="commit-plan-meta"><span>风险 {{ details.commitPlan.riskLevel }}</span><span>{{ details.commitPlan.generator === "deepseek" ? "AI 生成" : "系统规则生成" }}</span><span>{{ details.commitPlan.groupingMode === "single" ? "全部合成一次" : "按功能关联分组" }}</span></div><p>{{ details.commitPlan.summary }}</p><p v-if="details.commitPlan.generationWarning" class="commit-generation-warning">{{ details.commitPlan.generationWarning }}</p><details v-if="details.commitPlan.excludedFiles.length" class="commit-excluded-files"><summary>{{ details.commitPlan.excludedFiles.length }} 个文件可能含敏感信息、二进制或生成内容：仍会提交，仅跳过 AI 内容分析</summary><p v-for="file in details.commitPlan.excludedFiles" :key="file">{{ file }}</p></details><template v-if="details.commitPlan.groupingMode === 'feature'"><article v-for="group in details.commitPlan.groups" :key="group.id"><div class="commit-group-title"><b>{{ group.title }}</b><i :class="{ committed: group.status === 'committed' }">{{ group.status === "committed" ? "已提交" : `${group.files.length} 个文件` }}</i></div><textarea v-model="commitMessages[group.id]" rows="4" :disabled="loading || group.status === 'committed'" aria-label="提交信息和修改明细" placeholder="第一行填写提交标题；后续行可列出修改"></textarea><small>{{ group.riskNotes }}</small><details><summary>查看文件</summary><p v-for="file in group.files" :key="file">{{ file }}</p></details><button class="button primary small" v-bind:title="groupInScope(group.files) ? '' : '本组包含未选中的文件，请调整勾选或重新生成'" :disabled="loading || !!unresolved.length || gitStatus?.mergeInProgress || group.status === 'committed' || !groupInScope(group.files) || !commitMessages[group.id]?.trim()" @click="commitGroup(group.id, group.files)">{{ group.status !== 'committed' && !groupInScope(group.files) ? '请勾选本组文件或重新生成' : '提交本组' }}</button></article></template></div>
         </section>
-        <section v-if="postCommitPrompt" class="post-commit-guide"><div><small>提交已完成</small><b>{{ postCommitPrompt.message }}</b><code>{{ postCommitPrompt.commitHash.slice(0, 7) }}</code><p>提交只保存在本地，确认后可以推送到远程。</p></div><div><button class="button secondary" @click="postCommitPrompt = null">继续修改</button><button class="button primary" :disabled="loading || !canPush" @click="pushAfterCommit">推送到远程</button></div></section>
+        <section v-if="postCommitPrompt && !smartConflict" class="post-commit-guide"><div><small>提交已完成</small><b>{{ postCommitPrompt.message }}</b><code>{{ postCommitPrompt.commitHash.slice(0, 7) }}</code><p>{{ retryRemote ? "本地已提交，重试只执行未完成的远程操作。" : "提交已保存在本地。" }}</p></div><div><button class="button secondary" @click="postCommitPrompt = null">继续修改</button><button class="button primary" :disabled="loading || (!canPush && !retryRemote)" @click="pushAfterCommit">{{ retryRemote ? (retryRemote.pushOnly ? "重新推送" : "重试同步并推送") : "推送到远程" }}</button></div></section>
         <section v-if="gitStatus" class="git-safety-panel"><header><div><h3>安全撤销</h3><p>这些操作不会删除提交历史；临时保存会包含未跟踪文件。</p></div></header><div><button class="button secondary" :disabled="loading || !gitStatus.hasUncommittedChanges || gitStatus.mergeInProgress" @click="saveChangesTemporarily">临时保存修改</button><button class="button secondary" :disabled="loading || gitStatus.hasUncommittedChanges || !gitStatus.hasWorkbenchStash" @click="restoreTemporaryChanges">恢复临时修改</button><button class="button secondary" :disabled="loading || !gitStatus.mergeInProgress" @click="abortCurrentMerge">取消当前合并</button></div><small>已暂存文件可在上方文件列表中逐个“移出暂存区”，本地修改仍会保留。</small></section>
         <section v-if="gitStatus" class="git-branch-panel">
           <h3>分支操作</h3>
@@ -1108,6 +1339,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.smart-commit-review {display:grid; gap:10px; margin-top:14px; min-width:0}
+.smart-commit-review code {display:block; overflow-wrap:anywhere; margin:4px 0}
+.smart-commit-review textarea {width:100%; resize:vertical; line-height:1.6}
+.review-actions {display:flex; gap:8px; justify-content:flex-end; flex-wrap:wrap}
+.smart-commit-review small {color:var(--muted); line-height:1.6}
+.commit-notice,.manual-commit-editor .commit-notice small {display:block;color:var(--warning);overflow-wrap:anywhere}
+.drawer-git-feedback>div {display:flex;gap:8px}
+
 .smart-commit-message{margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2)}
 .smart-commit-message summary{cursor:pointer;color:var(--primary)}
 .smart-commit-message pre{max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.7;margin:10px 0 0}
@@ -1118,6 +1357,7 @@ onBeforeUnmount(() => {
 .asset-row-actions{gap:5px}.asset-row-button{height:30px;min-width:48px;border:1px solid var(--line);border-radius:7px;background:var(--surface-2);color:var(--muted);padding:0 9px;font-weight:700;white-space:nowrap}.asset-row-button:hover{border-color:color-mix(in srgb,var(--primary) 42%,var(--line));color:var(--primary)}.asset-row-button.launch{min-width:68px;background:var(--primary-soft);border-color:color-mix(in srgb,var(--primary) 42%,var(--line));color:var(--primary)}.asset-row-button.launch.stop{border-color:color-mix(in srgb,var(--danger) 48%,var(--line));background:color-mix(in srgb,var(--danger) 11%,var(--surface));color:var(--danger)}.asset-row-button.git{color:var(--primary)}.asset-row-button:disabled{opacity:.45;cursor:not-allowed}
 .drawer-project-title{min-width:0;flex:1}.drawer-project-title h2{margin:0 0 4px}.drawer-project-title p{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.drawer-header-actions{display:flex;flex:0 1 auto;min-width:0;max-width:100%;flex-wrap:nowrap;align-items:flex-start;justify-content:flex-end;gap:6px;margin-left:14px;overflow-x:auto}.drawer-action-button{height:36px;min-width:58px;flex:0 0 auto;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);color:var(--muted);padding:0 10px;font-weight:700;white-space:nowrap}.drawer-action-button:hover,.drawer-action-button.active{border-color:color-mix(in srgb,var(--primary) 45%,var(--line));color:var(--primary);background:var(--primary-soft)}.drawer-action-button.primary{min-width:70px;border-color:color-mix(in srgb,var(--primary) 48%,var(--line));background:var(--primary-fill);color:white}.drawer-action-button.primary.stop{border-color:color-mix(in srgb,var(--danger) 48%,var(--line));background:color-mix(in srgb,var(--danger) 11%,var(--surface));color:var(--danger)}.drawer-action-button.close{min-width:36px;width:36px;padding:0;font-size:17px}
 .asset-overview>header{display:flex;align-items:center;justify-content:space-between;gap:12px}.asset-overview>header h3{margin:0}.asset-overview-actions{display:flex;gap:8px}.auto-launch-tip{margin:10px 0 13px;padding:9px 11px;border-radius:7px;background:var(--primary-soft);color:var(--muted);font-size:10px;line-height:1.5}.asset-commands{padding:0;border-bottom:1px solid var(--line)}.asset-commands>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;cursor:pointer;font-weight:800}.asset-commands>summary small{font-weight:400;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.asset-commands[open]{padding:0 20px 16px}.asset-commands[open]>summary{margin:0 -20px 13px}.asset-form h3{margin-bottom:14px}.asset-form-advanced{margin:4px 0 14px;border:1px solid var(--line);border-radius:8px;padding:0 12px}.asset-form-advanced>summary{cursor:pointer;padding:11px 0;color:var(--primary);font-weight:700}.asset-form-advanced[open]{padding-bottom:4px}
+.git-stage-group{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--line);font-size:11px;font-weight:600;color:var(--text);background:var(--surface)}
 .git-remote-actions{display:grid;grid-template-columns:repeat(6,max-content);align-items:center;gap:8px}.git-remote-actions .remote-update-available{border-color:var(--warning);background:color-mix(in srgb,var(--warning) 14%,var(--surface));color:var(--warning);box-shadow:0 0 0 1px color-mix(in srgb,var(--warning) 20%,transparent)}.smart-commit-button{border-color:color-mix(in srgb,var(--primary) 55%,var(--line));background:linear-gradient(135deg,var(--primary),#7868e8);color:#fff}.git-action-help{display:block;margin-top:9px;color:var(--muted);line-height:1.5}.remote-refresh-note{display:block;margin-top:6px;color:var(--muted);line-height:1.5}.remote-refresh-note.updates{color:var(--warning)}.discard-confirmation{display:flex;align-items:center;gap:8px;margin-top:10px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--danger) 35%,var(--line));border-radius:8px;background:color-mix(in srgb,var(--danger) 8%,var(--surface))}.discard-confirmation>div{min-width:0;flex:1}.discard-confirmation b,.discard-confirmation span{display:block}.discard-confirmation span{margin-top:4px;color:var(--muted);font-size:10px;line-height:1.5}.git-changed-files{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);overflow:hidden}.git-changed-files summary{cursor:pointer;padding:10px 12px;color:var(--primary);font-weight:700}.git-stage-select-all{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--line);color:var(--muted)}.git-stage-select-all span{margin-left:auto;font-size:9px}.git-changed-files input{width:15px;height:15px;accent-color:var(--primary)}.git-changed-file-entry{border-top:1px solid var(--line)}.git-changed-files article{display:grid;grid-template-columns:18px 64px minmax(0,1fr) auto;align-items:center;gap:9px;padding:8px 12px}.git-stage-check{color:var(--success);text-align:center}.git-changed-files i{font-style:normal;color:var(--muted);font-size:9px}.git-changed-files code{min-width:0;overflow-wrap:anywhere}.git-changed-files em{font-style:normal;color:var(--muted);font-size:9px;white-space:nowrap}.git-changed-files em.staged{color:var(--success)}
 .asset-metrics .running b{color:var(--success)}.project-view-tabs{height:48px;display:flex;align-items:center;gap:6px;padding:7px 14px;border-bottom:1px solid var(--line)}.project-view-tabs button{height:32px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--muted);padding:0 14px}.project-view-tabs button.active{border-color:color-mix(in srgb,var(--primary) 30%,var(--line));background:var(--primary-soft);color:var(--primary);font-weight:800}.asset-table{min-width:1320px}.branch-name{max-width:170px!important;color:var(--primary)}.status-stack{display:flex;align-items:flex-start;flex-direction:column;gap:5px}.status-stack small{margin:0!important}.runtime-pill,.pending-pill{display:inline-flex;align-items:center;width:max-content;padding:5px 8px;border-radius:12px;font-style:normal;font-size:9px}.runtime-pill.starting{color:var(--warning);background:color-mix(in srgb,var(--warning) 12%,transparent)}.runtime-pill.running{color:var(--success);background:color-mix(in srgb,var(--success) 12%,transparent)}.runtime-pill.failed{color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,transparent)}.runtime-pill.stopped,.runtime-pill.idle{color:var(--muted);background:var(--surface-2)}.runtime-pill.large{font-size:10px;padding:7px 10px}.pending-pill.pending-high{color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,transparent)}.pending-pill.pending-medium{color:var(--warning);background:color-mix(in srgb,var(--warning) 12%,transparent)}.pending-pill.pending-low{color:var(--muted);background:var(--surface-2)}.pending-pill.pending-none{color:var(--success);background:color-mix(in srgb,var(--success) 10%,transparent)}
 .scan-settings-backdrop{z-index:240;align-items:center;justify-content:center;padding:30px}.scan-settings-dialog{width:min(720px,calc(100vw - 80px));max-height:calc(100vh - 70px);overflow:auto}.scan-settings-dialog>header{padding:17px 20px;border-bottom:1px solid var(--line);display:flex;align-items:flex-start;justify-content:space-between}.scan-settings-dialog h2{margin:0 0 5px}.scan-settings-dialog header p{margin:0;color:var(--muted)}.scan-settings-body{display:grid;gap:17px;padding:18px 20px}.scan-settings-body>label{display:grid;grid-template-columns:130px 90px 1fr;align-items:center;gap:10px}.scan-settings-body input{height:38px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);padding:0 10px}.scan-settings-body small{color:var(--muted);line-height:1.5}.scan-settings-body section>b{display:block;margin-bottom:9px}.scan-chip-list{display:flex;flex-wrap:wrap;gap:7px;min-height:30px}.scan-chip-list>span{display:flex;align-items:center;gap:6px;max-width:100%;padding:6px 8px;border-radius:7px;background:var(--surface-2)}.scan-chip-list code{overflow-wrap:anywhere}.scan-chip-list button{border:0;background:transparent;color:var(--muted)}.scan-add-row{display:grid;grid-template-columns:1fr auto;gap:8px;margin-top:9px}.scan-history{padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2)}.scan-history p{margin:6px 0;color:var(--muted)}.scan-history ul{max-height:100px;overflow:auto;margin:7px 0 0;padding-left:19px;color:var(--danger)}.scan-settings-dialog>footer{display:flex;justify-content:flex-end;gap:8px;padding:0 20px 20px}

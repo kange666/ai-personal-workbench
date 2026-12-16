@@ -1,5 +1,5 @@
 import { flushPromises, mount } from "@vue/test-utils";
-import { createMemoryHistory, createRouter } from "vue-router";
+import { RouterView, createMemoryHistory, createRouter } from "vue-router";
 // @ts-expect-error Vitest 在 Node 环境运行；前端生产类型配置无需引入 Node 全局类型。
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,9 +24,14 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock("../services/backend", () => ({
+  backgroundRequest:(fn:()=>unknown)=>fn(),
+  apiProjectLink:async (_:string,source?:string)=>source||null,
+  setApiFavorite:vi.fn(),
+  apiSyncCheck:async ()=>({expected:3,received:2,duplicates:1,checkedAt:"2026-08-31T08:00:00Z",failed:[{id:"77",label:"接口 77",reason:"请求失败",fieldNames:"请求体.attachmentNumber",method:"POST"}],missing:[{id:"old",label:"旧接口",reason:"未返回"}]}),
+  apiChangeLog:async ()=>[{id:1,endpointId:"ep-1",kind:"updated",title:"编辑",changes:["新增 响应字段"],at:"2026-08-31T08:00:00Z"}],
   isTauriRuntime: () => true,
   getApifoxCredentialStatus: async () => ({ configured:true,source:"Windows 凭据库" }),
-  listApiSources: async () => [{ id:"source-1",externalProjectId:"1001",apifoxProjectName:"客户接口",documentTitle:"示例服务",openapiVersion:"3.1.0",syncStatus:"ready",endpointCount:2,lastSyncedAt:"2026-08-31T08:00:00Z",lastError:"",createdAt:"",updatedAt:"" },{ id:"source-2",externalProjectId:"1002",apifoxProjectName:"订单接口",documentTitle:"订单服务",openapiVersion:"3.1.0",syncStatus:"ready",endpointCount:1,lastSyncedAt:"2026-08-31T08:00:00Z",lastError:"",createdAt:"",updatedAt:"" }],
+  listApiSources: vi.fn(async () => [{ id:"source-1",externalProjectId:"1001",apifoxProjectName:"客户接口",documentTitle:"示例服务",openapiVersion:"3.1.0",syncStatus:"ready",endpointCount:2,lastSyncedAt:"2026-08-31T08:00:00Z",lastError:"",createdAt:"",updatedAt:"" },{ id:"source-2",externalProjectId:"1002",apifoxProjectName:"订单接口",documentTitle:"订单服务",openapiVersion:"3.1.0",syncStatus:"ready",endpointCount:1,lastSyncedAt:"2026-08-31T08:00:00Z",lastError:"",createdAt:"",updatedAt:"" }]),
   listApiEndpoints: vi.fn(async (sourceId:string) => sourceId==="source-2" ? [
     { id:"ep-3",sourceId:"source-2",operationId:"getOrder",method:"GET",path:"/orders",title:"查询订单",description:"",tags:["订单"],deprecated:false,updatedAt:"",documentHash:"hash-1" },
   ] : [
@@ -63,11 +68,128 @@ describe("ApiDocsView", () => {
     Object.defineProperty(navigator,"clipboard",{ configurable:true,value:{ writeText:vi.fn(async()=>undefined) } });
   });
 
+  it("切到其他页面时迟到的详情不能把导航拉回接口页",async()=>{
+    let finish!:(value:ReturnType<typeof mocks.detailResult>)=>void;
+    mocks.detail.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
+    let complete!:(component:{template:string})=>void;
+    const router=createRouter({history:createMemoryHistory(),routes:[
+      {path:"/api-docs",component:ApiDocsView},
+      {path:"/reports",component:()=>new Promise<{template:string}>(resolve=>{complete=resolve;})},
+    ]});
+    await router.push("/api-docs");
+    const view=mount(RouterView,{global:{plugins:[router]}});
+    await flushPromises();
+    expect(mocks.detail).toHaveBeenCalledTimes(1);
+    const target=router.push("/reports");
+    await flushPromises();
+    finish(mocks.detailResult("ep-1"));
+    await flushPromises();
+    complete({template:"<div>目标报告</div>"});
+    await target;
+    await flushPromises();
+    expect(router.currentRoute.value.fullPath).toBe("/reports");
+    expect(view.text()).toContain("目标报告");
+    view.unmount();
+  });
+
+  it("详情未补全的记录能按字段查到，并定位到同步详情而不触发测试", async()=>{
+    const services=await import("../services/backend");
+    const previous=await services.listApiSources();
+    vi.mocked(services.listApiSources).mockResolvedValueOnce([{...previous[0],syncStatus:"partial"},previous[1]]);
+    const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
+    await router.push("/api-docs");await router.isReady();
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
+    await view.get('input[type=search]').setValue("attachmentNumber");
+    expect(view.get(".api-gap").text()).toContain("接口 77");
+    await view.get(".api-gap button").trigger("click");
+    await flushPromises();
+    expect(view.get(".api-focused").text()).toContain("attachmentNumber");
+    expect(mocks.execute).not.toHaveBeenCalled();
+    expect(syncApiSource).not.toHaveBeenCalled();
+    await router.push("/api-docs?history=1&issue=77&source=source-2");
+    await flushPromises();
+    expect(view.get(".api-history header").text()).toContain("订单接口");
+    expect(view.get(".api-focused").text()).toContain("接口 77");
+    view.unmount();
+  });
+
+  it("按模块筛选后切换项目会重置筛选，避免遗漏其他项目的接口",async()=>{
+    const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
+    await router.push("/api-docs");await router.isReady();
+    vi.mocked(listApiEndpoints).mockResolvedValueOnce([
+      {...mocks.detailResult("ep-1"),tags:["公开/用户"],moduleId:"1",documentHash:"h1"},
+      {...mocks.detailResult("ep-2"),tags:["内部/用户"],moduleId:"2",documentHash:"h2"}
+    ]);
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
+    await view.get('[aria-label="接口模块"]').setValue("2");
+    expect(view.findAll(".api-tree-endpoint")).toHaveLength(1);
+    expect(view.get(".api-tree-endpoint").text()).toContain("删除用户");
+    await view.get(".api-project-switch-trigger").trigger("click");
+    await view.findAll('[role="option"]')[1].trigger("click");
+    await flushPromises();
+    expect(view.find('[aria-label="接口模块"]').exists()).toBe(false);
+    expect(view.get(".api-tree-endpoint").text()).toContain("查询订单");
+    view.unmount();
+  });
+
+  it("某条详情异常时保留目录，其他接口仍能正常打开",async()=>{
+    const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
+    await router.push("/api-docs");await router.isReady();
+    mocks.detail.mockRejectedValueOnce(new Error("损坏的详情"));
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
+    expect(view.text()).toContain("损坏的详情");
+    expect(mocks.detail).toHaveBeenCalledTimes(1);
+    await view.get('input[type=search]').setValue("删除用户");
+    await view.get(".api-tree-endpoint").trigger("click");
+    await flushPromises();
+    expect(view.get(".api-detail-panel h2").text()).toContain("删除用户");
+    view.unmount();
+  });
+
+  it("跨项目检索字段后切换到正确的详情，同一页跳转也随路由更新",async()=>{
+    const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
+    await router.push("/api-docs");await router.isReady();
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
+    vi.mocked(listApiEndpoints).mockResolvedValueOnce([{...mocks.detailResult("ep-3"),documentHash:"h",fieldMatch:"响应 200.orderNo 订单号",remoteId:"35"}]);
+    await view.get(".api-options button").trigger("click");
+    await view.get('input[type="search"]').setValue("订单 orderNo");
+    await vi.waitFor(()=>expect(view.get(".api-tree-endpoint").text()).toContain("订单号"));
+    expect(listApiEndpoints).toHaveBeenLastCalledWith("",expect.objectContaining({query:"订单 orderNo"}));
+    await view.get(".api-tree-endpoint").trigger("click"); await flushPromises();
+    expect(router.currentRoute.value.query.endpoint).toBe("ep-3");
+    expect(view.get(".api-detail-panel h2").text()).toBe("查询订单");
+    await router.push("/api-docs?endpoint=ep-2");await flushPromises();
+    expect(view.get(".api-detail-panel h2").text()).toBe("删除用户");
+    await view.get(".api-context button").trigger("click");await flushPromises();
+    await view.get('[aria-label="接口筛选"]').setValue("favorite");
+    expect(view.findAll(".api-tree-endpoint")).toHaveLength(1);
+    expect(view.get(".api-tree-endpoint").text()).toContain("★ 删除用户");
+    view.unmount();
+  });
+
+  it("新项目未关联时不会意外展示上个项目，失败的同步可以单独重试",async()=>{
+    const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
+    await router.push("/api-docs?projectPath=example");await router.isReady();
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
+    expect(view.find(".api-detail-panel h2").exists()).toBe(false);
+    await view.get(".api-project-switch-trigger").trigger("click");
+    await view.get(".api-project-switch-menu button").trigger("click");await flushPromises();
+    await view.get(".api-binding .button").trigger("click");await flushPromises();
+    expect(view.get(".api-binding").text()).toContain("已关联");
+    await view.get(".api-meta button").trigger("click");await flushPromises();
+    expect(view.get(".api-history").text()).toContain("远端清单缺少 1 项");
+    expect(view.get(".api-history").text()).toContain("新增 响应字段");
+    vi.mocked(syncApiSource).mockResolvedValueOnce({sourceId:"source-1",projectName:"客户接口",status:"ready",added:1,updated:0,removed:0,total:3,error:""});
+    await view.get(".api-history details button").trigger("click");await flushPromises();
+    expect(syncApiSource).toHaveBeenCalledWith("source-1",{ids:["77"]});
+    view.unmount();
+  });
+
   it("目录显示持久化更新提示，搜索展开不清除，手动展开后清除", async () => {
     localStorage.setItem("workbench-api-doc-updates-v1:source-1",JSON.stringify({known:{"ep-1":"old","ep-2":"old"},unread:{}}));
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    const wrapper=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     expect(wrapper.get(".api-tree-group").text()).toContain("有更新");
     expect(wrapper.get(".api-tree-group .api-update-badge").attributes("title")).toContain("2 个接口有更新");
     expect(wrapper.get(".api-tree-toggle").attributes("aria-expanded")).toBe("false");
@@ -79,7 +201,7 @@ describe("ApiDocsView", () => {
     const saved=JSON.parse(localStorage.getItem("workbench-api-doc-updates-v1:source-1")!);
     expect(saved.unread).toEqual({});
     wrapper.unmount();
-    const reopened=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const reopened=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     expect(reopened.findAll(".api-update-badge")).toHaveLength(0);
     reopened.unmount();
   });
@@ -87,7 +209,7 @@ describe("ApiDocsView", () => {
   it("切换项目后详情仍在加载，立即离开也保留所选项目", async () => {
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    const mountView=()=>mount(ApiDocsView,{global:{plugins:[router]}});
+    const mountView=()=>mount(RouterView,{global:{plugins:[router]}});
     const view=mountView();await flushPromises();
     let finish!: () => void;
     mocks.detail.mockImplementationOnce(id=>new Promise(resolve=>{finish=()=>resolve(mocks.detailResult(id));}));
@@ -106,7 +228,7 @@ describe("ApiDocsView", () => {
     vi.mocked(syncApiSource).mockRejectedValueOnce("无项目权限");
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    const view=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     await view.get(".api-source-actions button").trigger("click");await flushPromises();
     expect(view.get(".scan-message.error").text()).toContain("无项目权限");
     expect(view.get(".api-detail-panel h2").text()).toBe("查询用户");
@@ -119,7 +241,7 @@ describe("ApiDocsView", () => {
     vi.mocked(syncAllApiSources).mockResolvedValue([summary,failed]);
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    const view=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     const syncButton=view.findAll("button").find(button=>button.text()==="同步全部")!;
     vi.mocked(listApiEndpoints).mockClear();
     await syncButton.trigger("click");await flushPromises();
@@ -139,7 +261,7 @@ describe("ApiDocsView", () => {
     });
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    const view=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     await view.findAll("button").find(button=>button.text()==="同步全部")!.trigger("click");
     await flushPromises();
     const notice=view.get(".scan-message.error").text();
@@ -160,7 +282,7 @@ describe("ApiDocsView", () => {
   it("重进时恢复项目，各项目独立保留接口和手动折叠的目录", async () => {
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    let view=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    let view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     const group=(name:string)=>view.findAll(".api-tree-toggle").find(button=>button.get("b").text()===name)!;
     const choose=async(name:string)=>{
       await view.get(".api-project-switch-trigger").trigger("click");
@@ -173,7 +295,7 @@ describe("ApiDocsView", () => {
     await group("用户").trigger("click");
     await choose("订单接口");
     view.unmount();await router.push("/api-docs");
-    view=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     expect(view.get(".api-project-switch-trigger").text()).toContain("订单接口");
     expect(router.currentRoute.value.query.endpoint).toBe("ep-3");
     await choose("客户接口");
@@ -190,11 +312,11 @@ describe("ApiDocsView", () => {
     localStorage.setItem(key+":source-1",JSON.stringify({endpoint:"removed",folders:["已删除目录"]}));
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs?source=source-1");await router.isReady();
-    let view=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    let view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     expect(router.currentRoute.value.query.endpoint).toBe("ep-1");
     expect(JSON.parse(localStorage.getItem(key+":source-1")!).folders).not.toContain("已删除目录");
     view.unmount();await router.push("/api-docs?endpoint=ep-3");
-    view=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     expect(view.get(".api-project-switch-trigger").text()).toContain("订单接口");
     expect(router.currentRoute.value.query.endpoint).toBe("ep-3");
     view.unmount();
@@ -203,7 +325,7 @@ describe("ApiDocsView", () => {
   it("按 Apifox 项目展示树形接口、可在项目名称下拉切换并复制接口内容", async () => {
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView},{path:"/settings",component:{template:"<div />"}}]});
     await router.push("/api-docs"); await router.isReady();
-    const wrapper=mount(ApiDocsView,{global:{plugins:[router]}});
+    const wrapper=mount(RouterView,{global:{plugins:[router]}});
     await flushPromises();
 
     expect(wrapper.find(".api-source-panel").exists()).toBe(false);
@@ -219,7 +341,8 @@ describe("ApiDocsView", () => {
     expect(wrapper.text()).not.toContain("全部方法");
     expect(wrapper.text()).not.toContain("全部目录 / 标签");
     expect(wrapper.find(".api-tree-folder").exists()).toBe(false);
-    expect(wrapper.text()).not.toContain("收藏");
+    expect(wrapper.find(".api-context").text()).toContain("收藏");
+    expect(wrapper.find(".api-options").text()).toContain("我的收藏");
     expect(wrapper.find(".api-endpoint-panel>header").text()).toContain("更新于");
     expect(wrapper.find(".api-endpoint-panel>header").text()).not.toContain("OpenAPI");
     await wrapper.findAll(".api-project-switch-menu>button").find(button=>button.text().includes("订单接口"))!.trigger("click");
@@ -275,7 +398,7 @@ describe("ApiDocsView", () => {
     mocks.execute.mockResolvedValueOnce({url:"https://api.example.com/users/1",method:"GET",status:200,statusText:"OK",success:true,elapsedMs:18,contentType:"text/html; charset=utf-8",requestData:{"path.id":"1"},responseData:"<!DOCTYPE html><html>前端页面</html>" as never,truncated:false});
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    const wrapper=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     await wrapper.findAll("button").find(button=>button.text().includes("接口测试"))!.trigger("click");await flushPromises();
     await wrapper.get('input[aria-label="选择 path.id"]').setValue(true);
     await wrapper.get('input[aria-label="参数值 path.id"]').setValue("1");
@@ -290,7 +413,7 @@ describe("ApiDocsView", () => {
   it("写操作必须在预览中明确确认后才能发送", async () => {
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView},{path:"/settings",component:{template:"<div />"}}]});
     await router.push("/api-docs");await router.isReady();
-    const wrapper=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     await wrapper.get('input[placeholder*="搜索名称"]').setValue("删除");
     await wrapper.get(".api-tree-endpoint").trigger("click");await flushPromises();
     await wrapper.findAll("button").find(button=>button.text().includes("接口测试"))!.trigger("click");await flushPromises();
@@ -317,7 +440,7 @@ describe("ApiDocsView", () => {
     });
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    const wrapper=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     await wrapper.findAll("button").find(button=>button.text().includes("接口测试"))!.trigger("click");await flushPromises();
     expect((wrapper.get('input[aria-label="选择 path.id"]').element as HTMLInputElement).checked).toBe(true);
     expect(wrapper.get('input[aria-label="选择 path.id"]').attributes('disabled')).toBeDefined();
@@ -354,7 +477,7 @@ describe("ApiDocsView", () => {
     });
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
     await router.push("/api-docs");await router.isReady();
-    const wrapper=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     await wrapper.findAll("button").find(button=>button.text().includes("接口测试"))!.trigger("click");await flushPromises();
     await wrapper.get('.api-parameter-select-all input').setValue(true);
     await wrapper.get('input[aria-label="参数值 query.enabled"]').setValue("anything");
@@ -371,7 +494,7 @@ describe("ApiDocsView", () => {
   it("可以不关联规范项目直接新增 Apifox 项目并保存统一配置", async () => {
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView},{path:"/settings",component:{template:"<div />"}}]});
     await router.push("/api-docs");await router.isReady();
-    const wrapper=mount(ApiDocsView,{global:{plugins:[router]}});await flushPromises();
+    const wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     await wrapper.findAll("button").find(button=>button.text().includes("新增 Apifox 项目"))!.trigger("click");await flushPromises();
     expect(wrapper.find(".api-project-settings-editor").classes()).toContain("api-project-settings-editor");
     expect(wrapper.text()).toContain("Apifox 项目");
@@ -392,7 +515,7 @@ describe("ApiDocsView", () => {
   it("切换接口时只在详情面板显示加载状态", async () => {
     const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView},{path:"/settings",component:{template:"<div />"}}]});
     await router.push("/api-docs");await router.isReady();
-    const wrapper=mount(ApiDocsView,{global:{plugins:[router]}});
+    const wrapper=mount(RouterView,{global:{plugins:[router]}});
     await flushPromises();
     let release=()=>{};
     mocks.detail.mockImplementationOnce((id:string)=>new Promise(resolve=>{release=()=>resolve(mocks.detailResult(id));}));

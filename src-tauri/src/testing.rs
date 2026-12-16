@@ -11,7 +11,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::Manager;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -28,6 +28,8 @@ const COMMON_REAL_SPEC: &str = include_str!("../assets/testing/workbench-real-co
 
 #[path = "testing/queries.rs"]
 mod queries;
+#[path = "testing/recommendations.rs"]
+mod recommendations;
 
 #[derive(Default, Clone)]
 pub struct TestProcessState {
@@ -280,6 +282,8 @@ pub struct TestProject {
     pub capabilities: TestCapabilities,
     pub warnings: Vec<String>,
     pub inspected: bool,
+    pub menu_sources: Vec<String>,
+    pub dynamic_menu_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,6 +373,10 @@ pub struct TestRecommendation {
     changed_files: Vec<String>,
     reason: String,
     recommended_mode: String,
+    evidence: Vec<recommendations::Evidence>,
+    endpoints: Vec<recommendations::Endpoint>,
+    scenarios: Vec<String>,
+    executable: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -945,7 +953,8 @@ fn project_capabilities(root: &Path) -> TestCapabilities {
         || root.join("playwright.config.cjs").is_file()
         || root.join("playwright.config.ts").is_file();
     TestCapabilities {
-        mock: has_script(&scripts, "test:menu")
+        mock: playwright_cli
+            && has_script(&scripts, "test:menu")
             && root
                 .join("e2e")
                 .join("specs")
@@ -957,7 +966,8 @@ fn project_capabilities(root: &Path) -> TestCapabilities {
         source_style: has_script(&scripts, "test:page-style")
             || root.join("src").is_dir()
             || root.join("pages.json").is_file(),
-        browser_style: has_script(&scripts, "test:page-style:browser")
+        browser_style: playwright_cli
+            && has_script(&scripts, "test:page-style:browser")
             && root
                 .join("e2e")
                 .join("specs")
@@ -1023,7 +1033,6 @@ struct RegisteredPage {
 
 #[derive(Clone)]
 struct DynamicMenuCacheEntry {
-    checked_at: Instant,
     pages: Vec<RegisteredPage>,
 }
 
@@ -1070,7 +1079,11 @@ fn normalized_component(value: &str) -> String {
 
 fn source_path_for_component(root: &Path, component: &str) -> Option<(String, String)> {
     let component = normalized_component(component);
-    if component.is_empty() {
+    if component.is_empty()
+        || Path::new(&component)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
         return None;
     }
     let direct = root
@@ -1545,7 +1558,8 @@ fn menu_api_candidates(root: &Path) -> Vec<String> {
         let Some(dev_api_start) = dev_api_start else {
             continue;
         };
-        let block = &source[dev_api_start..source.len().min(dev_api_start + 1200)];
+        let end = source.floor_char_boundary(source.len().min(dev_api_start + 1200));
+        let block = &source[dev_api_start..end];
         if let Some(target) = js_quoted_property(block, "target") {
             candidates.push(format!(
                 "{}/api/menu/getRouters",
@@ -1553,62 +1567,92 @@ fn menu_api_candidates(root: &Path) -> Vec<String> {
             ));
         }
     }
+    candidates.retain(|candidate| {
+        reqwest::Url::parse(candidate).is_ok_and(|url| {
+            ["https", "http"].contains(&url.scheme())
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+    });
     candidates.sort();
     candidates.dedup();
     candidates
 }
 
-fn fetch_dynamic_menu_pages(root: &Path) -> Vec<RegisteredPage> {
+fn cached_dynamic_pages(root: &Path) -> Vec<RegisteredPage> {
     let key = display_path(root).to_lowercase();
-    let cache = DYNAMIC_MENU_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(cache) = cache.lock() {
-        if let Some(entry) = cache.get(&key) {
-            if entry.checked_at.elapsed() < Duration::from_secs(30) {
-                return entry.pages.clone();
-            }
+    DYNAMIC_MENU_CACHE
+        .get()
+        .and_then(|cache| {
+            cache
+                .lock()
+                .ok()?
+                .get(&key)
+                .map(|entry| entry.pages.clone())
+        })
+        .unwrap_or_default()
+}
+
+// 读取列表和推荐时绝不带凭据联网。仅在界面确认了具体目标后发起一次只读请求。
+#[tauri::command]
+pub async fn sync_dynamic_test_menus(
+    state: tauri::State<'_, DatabaseState>,
+    project_path: String,
+    source: String,
+) -> Result<usize, String> {
+    let database = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (root, _) = canonical_project_asset(&database, &project_path)?;
+        if !menu_api_candidates(&root).contains(&source) {
+            return Err("项目菜单地址已变更，请刷新并重新确认。".to_string());
         }
-    }
-    let token = std::env::var("HLZT_TOKEN").unwrap_or_default();
-    let mut pages = Vec::new();
-    if !token.trim().is_empty() {
-        if let Ok(client) = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_millis(800))
-            .timeout(Duration::from_secs(3))
+        let token = std::env::var("HLZT_TOKEN").unwrap_or_default();
+        if token.trim().is_empty() {
+            return Err("未配置菜单读取凭据，请检查 Windows 用户环境变量 HLZT_TOKEN。".into());
+        }
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-        {
-            for url in menu_api_candidates(root) {
-                let Ok(response) = client.get(url).header("hlzt-token", &token).send() else {
-                    continue;
-                };
-                let Ok(value) = response.json::<Value>() else {
-                    continue;
-                };
-                pages = dynamic_pages_from_response(root, &value);
-                if !pages.is_empty() {
-                    break;
-                }
-            }
+            .map_err(|_| "无法初始化菜单请求。")?;
+        let response = client
+            .get(source)
+            .header("hlzt-token", token)
+            .send()
+            .map_err(|_| "菜单请求失败，请核对授权地址和网络。")?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "菜单读取失败（HTTP {}），已保留上次菜单。",
+                response.status().as_u16()
+            ));
         }
-    }
-    if let Ok(mut cache) = cache.lock() {
+        let value: Value = serde_json::from_reader(response.take(8 * 1024 * 1024))
+            .map_err(|_| "菜单响应无效或超出 8 MB。")?;
+        let pages = dynamic_pages_from_response(&root, &value);
         if pages.is_empty() {
-            if let Some(previous) = cache.get(&key).filter(|entry| !entry.pages.is_empty()) {
-                return previous.pages.clone();
-            }
+            return Err("没有识别到当前项目可用的菜单，已保留上次菜单。".into());
         }
-        cache.insert(
-            key,
-            DynamicMenuCacheEntry {
-                checked_at: Instant::now(),
-                pages: pages.clone(),
-            },
-        );
-    }
-    pages
+        let count = pages.len();
+        DYNAMIC_MENU_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| "菜单缓存不可用。")?
+            .insert(
+                display_path(&root).to_lowercase(),
+                DynamicMenuCacheEntry { pages },
+            );
+        Ok(count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn registered_vue_pages(root: &Path) -> Vec<RegisteredPage> {
-    let mut pages = fetch_dynamic_menu_pages(root);
+    let mut pages = cached_dynamic_pages(root);
     pages.extend(visible_local_router_pages(root));
     pages.sort_by(|left, right| left.route.cmp(&right.route));
     pages.dedup_by(|left, right| left.route == right.route || left.component == right.component);
@@ -1623,7 +1667,8 @@ fn same_canonical_path(left: &Path, right: &Path) -> bool {
 }
 
 fn catalog_menu(
-    state: &DatabaseState,
+    history: &HashMap<String, queries::MenuHistory>,
+    available: &TestCapabilities,
     root: &Path,
     project_name: &str,
     kind: &str,
@@ -1633,8 +1678,7 @@ fn catalog_menu(
     source_path: String,
     case: Option<(&Value, &Path)>,
 ) -> Result<TestMenu, String> {
-    let latest = latest_db_run_for_project(state, &id, root)?;
-    let available = project_capabilities(root);
+    let latest = history.get(&id);
     let has_case = case.is_some();
     Ok(TestMenu {
         id,
@@ -1658,11 +1702,9 @@ fn catalog_menu(
             browser_style: has_case && available.browser_style,
         },
         tested: latest.is_some(),
-        latest_status: latest.as_ref().map(|run| run.status.clone()),
-        latest_time: latest
-            .as_ref()
-            .and_then(|run| run.finished_at.clone().or(Some(run.started_at.clone()))),
-        latest_report_path: latest.and_then(|run| run.source_report_path),
+        latest_status: latest.map(|run| run.status.clone()),
+        latest_time: latest.map(|run| run.time.clone()),
+        latest_report_path: latest.and_then(|run| run.file.clone()),
     })
 }
 
@@ -1679,6 +1721,8 @@ fn project_menus(
     } else {
         registered_vue_pages(root)
     };
+    let history = queries::menu_history(state, project_name, root)?;
+    let available = project_capabilities(root);
     for page in pages {
         let case = cases.iter().find(|(value, _)| {
             let case_component = value
@@ -1718,7 +1762,8 @@ fn project_menus(
                 }
             });
         menus.push(catalog_menu(
-            state,
+            &history,
+            &available,
             root,
             project_name,
             &kind,
@@ -1780,6 +1825,8 @@ fn list_test_projects_for_state(state: &DatabaseState) -> Result<Vec<TestProject
                 },
                 warnings: Vec::new(),
                 inspected: false,
+                menu_sources: Vec::new(),
+                dynamic_menu_count: 0,
             })
         })
         .collect())
@@ -1814,6 +1861,12 @@ pub async fn get_test_project(
             capabilities,
             warnings,
             inspected: true,
+            menu_sources: if root.join("pages.json").is_file() {
+                Vec::new()
+            } else {
+                menu_api_candidates(&root)
+            },
+            dynamic_menu_count: cached_dynamic_pages(&root).len(),
         })
     })
     .await
@@ -1845,66 +1898,6 @@ fn list_test_menus_for_state(
     }
 }
 
-fn git_changed_paths(root: &Path) -> BTreeSet<String> {
-    let mut paths = BTreeSet::new();
-    for args in [
-        vec!["status", "--porcelain=v1", "--untracked-files=all"],
-        vec!["diff", "--name-only", "HEAD~1..HEAD"],
-    ] {
-        let mut command = codex_video::hidden_command(Path::new("git"));
-        command.current_dir(root).args(args);
-        let Ok(output) = command.output() else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let value = if line.len() > 3 && line.as_bytes().get(2) == Some(&b' ') {
-                &line[3..]
-            } else {
-                line
-            };
-            let path = value
-                .rsplit(" -> ")
-                .next()
-                .unwrap_or(value)
-                .trim()
-                .replace('\\', "/");
-            if !path.is_empty() {
-                paths.insert(path);
-            }
-        }
-    }
-    paths
-}
-
-fn menu_changed_files(menu: &TestMenu, root: &Path, changes: &BTreeSet<String>) -> Vec<String> {
-    let source = menu.source_path.replace('\\', "/").to_lowercase();
-    let parent = source
-        .rsplit_once('/')
-        .map(|value| value.0)
-        .unwrap_or(&source);
-    let source_content = fs::read_to_string(root.join(&menu.source_path))
-        .unwrap_or_default()
-        .to_lowercase();
-    changes
-        .iter()
-        .filter(|changed| {
-            let normalized = changed.to_lowercase();
-            normalized == source
-                || normalized.starts_with(&format!("{parent}/"))
-                || normalized
-                    .rsplit('/')
-                    .next()
-                    .and_then(|file| file.split('.').next())
-                    .is_some_and(|stem| stem.len() > 3 && source_content.contains(stem))
-        })
-        .cloned()
-        .collect()
-}
-
 #[tauri::command]
 pub async fn recommend_tests_from_git(
     state: tauri::State<'_, DatabaseState>,
@@ -1920,61 +1913,7 @@ fn recommend_tests_for_state(
     state: &DatabaseState,
     project_path: Option<String>,
 ) -> Result<Vec<TestRecommendation>, String> {
-    let (projects, menus): (Vec<PathBuf>, Vec<TestMenu>) =
-        if let Some(path) = project_path.filter(|value| !value.trim().is_empty()) {
-            let (root, name) = canonical_project_asset(&state, &path)?;
-            (vec![root.clone()], project_menus(&state, &root, &name)?)
-        } else {
-            (
-                vec![client_root(), app_root()],
-                client_menus(&state)?
-                    .into_iter()
-                    .chain(app_menus(&state)?)
-                    .collect(),
-            )
-        };
-    let changes_by_root = projects
-        .iter()
-        .map(|root| (display_path(root), git_changed_paths(root)))
-        .collect::<Vec<_>>();
-    let mut recommendations = Vec::new();
-    for menu in menus {
-        let root = PathBuf::from(&menu.project_path);
-        let changes = changes_by_root
-            .iter()
-            .find(|(path, _)| path.eq_ignore_ascii_case(&menu.project_path))
-            .map(|(_, changes)| changes)
-            .cloned()
-            .unwrap_or_default();
-        let changed_files = menu_changed_files(&menu, &root, &changes);
-        if changed_files.is_empty() {
-            continue;
-        }
-        recommendations.push(TestRecommendation {
-            menu_id: menu.id,
-            project: menu.project.clone(),
-            project_path: menu.project_path.clone(),
-            menu_name: menu.name,
-            reason: format!(
-                "检测到 {} 个与该页面直接相关的 Git 变更",
-                changed_files.len()
-            ),
-            recommended_mode: if menu.capabilities.mock {
-                "mock"
-            } else {
-                "source-style"
-            }
-            .into(),
-            changed_files,
-        });
-    }
-    recommendations.sort_by(|a, b| {
-        b.changed_files
-            .len()
-            .cmp(&a.changed_files.len())
-            .then(a.menu_name.cmp(&b.menu_name))
-    });
-    Ok(recommendations)
+    recommendations::for_project(state, project_path)
 }
 
 #[tauri::command]
@@ -1983,14 +1922,16 @@ pub async fn list_test_runs(
     menu_id: Option<String>,
     project_path: Option<String>,
     summary: Option<bool>,
+    compact: Option<bool>,
 ) -> Result<Vec<TestRun>, String> {
     let database = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        queries::list_runs_for_state(
+        queries::run_history(
             &database,
             menu_id.as_deref(),
             project_path.as_deref(),
             summary.unwrap_or(false),
+            compact.unwrap_or(false),
         )
     })
     .await
@@ -2588,7 +2529,8 @@ pub fn list_test_suites(
         .into_iter()
         .find(|menu| menu.id == menu_id)
         .ok_or_else(|| "没有找到对应功能或页面。".to_string())?;
-    let common_spec = ensure_common_real_spec(&root)?;
+    // 预览配置只展示预计的文件位置，实际执行经确认后再创建。
+    let common_spec = common_spec_target(&root)?;
     let mut suites = vec![TestSuite {
         id: COMMON_REAL_SUITE_ID.into(),
         name: "公共通用用例".into(),
@@ -3269,14 +3211,42 @@ fn regex_escape(value: &str) -> String {
     result
 }
 
-fn ensure_common_real_spec(root: &Path) -> Result<PathBuf, String> {
+fn common_spec_target(root: &Path) -> Result<PathBuf, String> {
     let directory = root.join("e2e").join("specs");
-    fs::create_dir_all(&directory).map_err(|error| format!("无法创建公共测试用例目录：{error}"))?;
-    let path = directory.join(COMMON_REAL_SPEC_FILE);
-    let current = fs::read_to_string(&path).unwrap_or_default();
-    if current != COMMON_REAL_SPEC {
-        fs::write(&path, COMMON_REAL_SPEC)
-            .map_err(|error| format!("无法写入公共通用测试用例：{error}"))?;
+    for name in [COMMON_REAL_SPEC_FILE, "astrion-common-v3.spec.js"] {
+        let target = directory.join(name);
+        if !target.exists() || fs::read_to_string(&target).is_ok_and(|s| s == COMMON_REAL_SPEC) {
+            return Ok(target);
+        }
+    }
+    Err("公共测试文件已有不同内容，已保留原文件。请先核对测试目录。".into())
+}
+
+fn ensure_common_real_spec(root: &Path) -> Result<PathBuf, String> {
+    let path = common_spec_target(root)?;
+    let directory = path.parent().ok_or("公共测试目录无效")?;
+    let canonical = root.canonicalize().map_err(|_| "项目路径无效")?;
+    for item in [root.join("e2e"), directory.to_owned()] {
+        if !item.exists() {
+            fs::create_dir(&item).map_err(|_| "无法创建测试目录")?;
+        }
+        if !item.canonicalize().is_ok_and(|p| p.starts_with(&canonical)) {
+            return Err("测试目录不在当前项目内。".into());
+        }
+    }
+    if path.is_symlink() {
+        return Err("公共用例不能指向链接文件。".into());
+    }
+    if !path.exists() {
+        let mut spec = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|_| "无法创建公共测试文件，未覆盖已有内容。")?;
+        spec.write_all(COMMON_REAL_SPEC.as_bytes())
+            .map_err(|_| "写入公共测试文件失败。")?;
+    } else if !fs::read_to_string(&path).is_ok_and(|s| s == COMMON_REAL_SPEC) {
+        return Err("测试文件已经变化，未覆盖原文件。".into());
     }
     Ok(path)
 }
@@ -3848,13 +3818,14 @@ fn execute_project(
             cleanup_status: "not-applicable".into(),
         });
     }
-    if options.mode == "real"
+    let spec = if options.mode == "real"
         && selected_real_suite_id(options.test_suite_id.as_deref()) == COMMON_REAL_SUITE_ID
     {
-        ensure_common_real_spec(root)?;
-    }
-    let spec = spec_for_mode_and_suite(root, menu, &options.mode, options.test_suite_id.as_deref())
-        .ok_or_else(|| "没有找到对应测试规格文件。".to_string())?;
+        ensure_common_real_spec(root)?
+    } else {
+        spec_for_mode_and_suite(root, menu, &options.mode, options.test_suite_id.as_deref())
+            .ok_or_else(|| "没有找到对应测试规格文件。".to_string())?
+    };
     if !spec.is_file() {
         return Err(format!("测试规格文件不存在：{}", spec.display()));
     }
@@ -3902,19 +3873,27 @@ fn execute_project(
             menu.case_id.clone().unwrap_or_else(|| safe_case_id(menu)),
         )
         .env("E2E_JSON_REPORT", display_path(&raw_path));
-    if let Some(account) = options
-        .account
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        command.env("E2E_TEST_ACCOUNT", account);
+    if options.mode != "real" || options.use_environment_token == Some(false) {
+        command
+            .env_remove("HLZT_TOKEN")
+            .env_remove("E2E_AUTH_TOKEN")
+            .env_remove("E2E_TEST_ACCOUNT");
     }
-    if let Some(token) = options
-        .token
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        command.env("E2E_AUTH_TOKEN", token);
+    if options.mode == "real" {
+        if let Some(account) = options
+            .account
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            command.env("E2E_TEST_ACCOUNT", account);
+        }
+        if let Some(token) = options
+            .token
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            command.env("E2E_AUTH_TOKEN", token);
+        }
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let child = command
@@ -4872,7 +4851,7 @@ mod tests {
     use std::path::Path;
     use uuid::Uuid;
 
-    fn sample_menu(root: &Path) -> TestMenu {
+    pub(super) fn sample_menu(root: &Path) -> TestMenu {
         TestMenu {
             id: "project:example-page".into(),
             project: "fixture".into(),

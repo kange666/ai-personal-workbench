@@ -17,6 +17,7 @@ mod notifications;
 mod parity;
 mod parity_catalog;
 mod project_identity;
+mod project_workspace;
 mod reports;
 mod suggestions;
 mod system_performance;
@@ -527,22 +528,55 @@ fn quota_tray_tooltip(quota: Option<&codex::TrayQuota>) -> String {
     }
 }
 
+pub(crate) fn isolated_audit() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os("ASTRION_AUDIT_MODE").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let context = tauri::generate_context!();
+    // 只有调试版可启用隔离审查。窗口创建前即隔离标识，避免与已安装的工作台争抢单实例和焦点。
+    let audit_mode = isolated_audit();
+    #[cfg(debug_assertions)]
+    let context = if audit_mode {
+        let mut context = context;
+        let config = context.config_mut();
+        config.identifier = format!("com.local.astrion-audit-{}", std::process::id());
+        if std::env::var_os("ASTRION_AUDIT_HIDDEN").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            for window in &mut config.app.windows {
+                window.visible = false;
+                window.focus = false;
+                window.focusable = false;
+                window.skip_taskbar = true;
+            }
+        }
+        context
+    } else {
+        context
+    };
     #[cfg(windows)]
     if let Err(error) = windows_shell::set_app_identity(&context.config().identifier) {
         eprintln!("{error}");
     }
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    let builder = if audit_mode {
+        builder.plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("isolated-audit")
+                .js_init_script("window.__ASTRION_ISOLATED__=true;")
+                .build(),
+        )
+    } else {
         // 单实例插件必须最先注册，避免开机启动项或快捷方式重复拉起工作台。
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
         }))
+    };
+    let app=builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -551,7 +585,7 @@ pub fn run() {
         .manage(system_performance::SystemPerformanceState::default())
         .manage(testing::TestProcessState::default())
         .manage(testing::TestCaseGenerationState::default())
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
                 match windows_shell::install_window_icons(&window) {
@@ -574,11 +608,6 @@ pub fn run() {
             }
 
             // 开发审查模式必须显式指定隔离目录，避免桌面样式验收写入用户正在使用的数据库。
-            #[cfg(debug_assertions)]
-            let audit_mode = std::env::var_os("ASTRION_AUDIT_MODE").as_deref()
-                == Some(std::ffi::OsStr::new("1"));
-            #[cfg(not(debug_assertions))]
-            let audit_mode = false;
             let path = if audit_mode {
                 let directory = std::env::var_os("ASTRION_AUDIT_DATA_DIR")
                     .filter(|value| !value.is_empty())
@@ -590,8 +619,15 @@ pub fn run() {
             ensure_parent(&path).map_err(std::io::Error::other)?;
             if let Some(directory) = path.parent() { diagnostics::initialize(directory.join("diagnostics")); }
             let state = DatabaseState::new(path).map_err(std::io::Error::other)?;
+            state.connect().map_err(std::io::Error::other)?.execute(
+                "UPDATE api_sources SET sync_status=CASE WHEN last_synced_at IS NULL THEN 'error' ELSE 'stale' END,last_error='上次同步未正常完成，已保留现有缓存。' WHERE sync_status='syncing'",[]
+            )?;
             testing::recover_incomplete_test_runs(&state).map_err(std::io::Error::other)?;
             app.manage(state.clone());
+            // 审查副本不创建托盘，不启动消息发送、定时扫描或任务恢复。
+            if audit_mode {
+                return Ok(());
+            }
 
             let show_item = MenuItem::with_id(app, "show", "打开工作台", true, None::<&str>)?;
             let email_item = CheckMenuItem::with_id(
@@ -659,11 +695,6 @@ pub fn run() {
                 });
             tray_builder.build(app)?;
 
-            // 审查副本只提供前端显式发起的只读页面请求，不启动邮件、维护、发布恢复等后台任务。
-            if audit_mode {
-                return Ok(());
-            }
-
             let quota_app = app.handle().clone();
             let quota_state = state.clone();
             std::thread::spawn(move || {
@@ -699,20 +730,20 @@ pub fn run() {
                 if let Err(error) = diagnostics::run_task("daily-backup", "每日数据备份", || maintenance::ensure_daily_backup_for_state(&history_state)) {
                     eprintln!("启动时创建每日数据库备份失败：{error}");
                 }
-                if let Err(error) = parity::sync_feature_parity_for_state(&history_state) {
+                if let Err(error) = diagnostics::run_task("parity","PC 与 APP 对照",||parity::sync_feature_parity_for_state(&history_state)) {
                     eprintln!("启动时同步 PC/APP 对照矩阵失败：{error}");
                 }
-                if let Err(error) = videos::sync_video_pipeline_for_state(&history_state) {
+                if let Err(error) = diagnostics::run_task("videos","视频流水线",||videos::sync_video_pipeline_for_state(&history_state)) {
                     eprintln!("启动时同步视频生产流水线失败：{error}");
                 }
                 match diagnostics::run_task("history-sync", "历史记录同步", || reports::sync_history_if_sources_changed(&history_state)) {
                     Ok(_) => { let _ = history_app.emit("codex-data-updated", ()); }
                     Err(error) => eprintln!("启动时同步 Codex 历史失败：{error}"),
                 }
-                if let Err(error) = diagnostics::run_task("knowledge-sync", "知识整理", || knowledge::sync_knowledge_for_state(&history_state)) {
+                if let Err(error) = knowledge::sync_knowledge_for_state(&history_state) {
                     eprintln!("启动时自动整理知识失败：{error}");
                 }
-                if let Err(error) = suggestions::sync_task_suggestions_for_state(&history_state) {
+                if let Err(error)=diagnostics::run_task("suggestions","任务建议",||suggestions::sync_task_suggestions_for_state(&history_state)) {
                     eprintln!("启动时提取任务建议失败：{error}");
                 }
                 if let Err(error) = notifications::sync_codex_notifications_for_state(&history_state) {
@@ -725,7 +756,7 @@ pub fn run() {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(30));
                 loop {
-                    match diagnostics::run_task("codex-scan", "Codex 记录扫描", || codex::scan_codex_sessions_for_state(&token_refresh_state)) {
+                    match codex::scan_codex_sessions_for_state(&token_refresh_state) {
                         Ok(_) => { let _ = token_refresh_app.emit("codex-data-updated", ()); }
                         Err(error) => eprintln!("自动刷新 Codex Token 失败：{error}"),
                     }
@@ -779,9 +810,9 @@ pub fn run() {
                     for result in [
                         codex::scan_codex_sessions_for_state(&maintenance_state).map(|_| ()),
                         git::scan_git_repositories_for_state(&maintenance_state).map(|_| ()),
-                        reports::ensure_scheduled_reports(&maintenance_state).map(|_| ()),
+                        diagnostics::run_task("reports","定时报告",||reports::ensure_scheduled_reports(&maintenance_state)).map(|_| ()) ,
                         knowledge::sync_knowledge_for_state(&maintenance_state).map(|_| ()),
-                        suggestions::sync_task_suggestions_for_state(&maintenance_state).map(|_| ()),
+                        diagnostics::run_task("suggestions","任务建议",||suggestions::sync_task_suggestions_for_state(&maintenance_state)).map(|_| ()) ,
                     ] {
                         if let Err(error) = result { failed = true; eprintln!("每日维护失败：{error}"); }
                     }
@@ -810,6 +841,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_version,
             diagnostics::list_background_task_status,
+            diagnostics::sync::list_sync_status,
             tray_icon_style,
             set_tray_icon_style,
             database::database_health,
@@ -851,7 +883,9 @@ pub fn run() {
             tapd::continue_tapd_codex_job,
             tapd::run_tapd_codex_job_tests,
             tapd::review_tapd_codex_job,
+            tapd::review::retry_tapd_review_steps,
             database::token_summary,
+            database::token_analysis,
             database::list_conversation_metrics,
             database::set_conversation_project,
             database::token_trend,
@@ -862,6 +896,10 @@ pub fn run() {
             apifox::save_apifox_token,
             apifox::clear_apifox_token,
             apifox::list_api_sources,
+            apifox::catalog::api_sync_check,
+            apifox::catalog::api_change_log,
+            apifox::catalog::api_project_link,
+            apifox::catalog::set_api_favorite,
             apifox::save_api_source,
             apifox::remove_api_source,
             apifox::sync_api_source,
@@ -882,6 +920,7 @@ pub fn run() {
             content::generate_daily_content,
             content::update_content_status,
             codex::scan_codex_sessions,
+            codex::recalculate_token_usage,
             codex::codex_quota,
             codex_video::codex_cli_status,
             codex_video::content_video_job,
@@ -920,6 +959,8 @@ pub fn run() {
             project_identity::save_project_profile,
             project_identity::preview_project_profile,
             git::repository_asset_details,
+            project_workspace::project_overview,
+            project_workspace::work_record_context,
             git::save_repository_asset,
             git::generate_commit_plan,
             git::set_repository_pinned,
@@ -959,6 +1000,8 @@ pub fn run() {
             reports::daily_activity,
             reports::history_coverage,
             reports::save_report,
+            reports::editor::report_editor_data,
+            reports::editor::save_report_draft,
             reports::set_report_locked,
             knowledge::list_knowledge,
             knowledge::sync_knowledge,
@@ -968,6 +1011,7 @@ pub fn run() {
             knowledge::list_knowledge_codex_jobs,
             knowledge::start_knowledge_codex_job,
             ai::ai_status,
+                ai::models::save_ai_models,
             ai::save_deepseek_key,
             ai::clear_deepseek_key,
             ai::test_deepseek,
@@ -977,6 +1021,7 @@ pub fn run() {
             ai::refine_report_with_ai,
             ai::ask_knowledge,
             testing::list_test_menus,
+            testing::sync_dynamic_test_menus,
             testing::list_test_projects,
             testing::get_test_project,
             testing::list_test_scenarios,

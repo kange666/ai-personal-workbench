@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
-const HISTORY_SUMMARY_VERSION: &str = "14";
+pub(crate) mod editor;
+
+const HISTORY_SUMMARY_VERSION: &str = "15";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +78,14 @@ pub struct DailyActivity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportRecord {
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub has_draft: bool,
+    #[serde(default)]
+    pub has_candidate: bool,
     pub id: String,
     pub report_type: String,
     pub period_start: String,
@@ -837,6 +847,12 @@ fn build_content(
         .iter()
         .map(|task| task.project.as_str())
         .chain(conversations.iter().map(|item| item.project.as_str()))
+        .chain(
+            git_facts
+                .iter()
+                .filter(|g| git_work_summary(&g.subject).is_some())
+                .map(|g| g.project.as_str()),
+        )
         .collect();
     let mut lines = vec![
         format!("# {title}"),
@@ -872,16 +888,8 @@ fn build_content(
         String::new(),
     ];
     let mut project_work: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let active_projects = tasks
-        .iter()
-        .map(|task| task.project.as_str())
-        .chain(conversations.iter().map(|item| item.project.as_str()))
-        .collect::<HashSet<_>>();
     let mut git_candidates: BTreeMap<String, Vec<(i64, String, String)>> = BTreeMap::new();
     for commit in git_facts {
-        if !active_projects.contains(commit.project.as_str()) {
-            continue;
-        }
         let Some(summary) = git_work_summary(&commit.subject) else {
             continue;
         };
@@ -1214,22 +1222,39 @@ fn generate_for_date(
     report_type: &str,
     reference: NaiveDate,
 ) -> Result<ReportRecord, String> {
+    generate_for_project(state, report_type, reference, "")
+}
+
+fn generate_for_project(
+    state: &DatabaseState,
+    report_type: &str,
+    reference: NaiveDate,
+    scope: &str,
+) -> Result<ReportRecord, String> {
     project_identity::sync_project_profiles_for_state(state)?;
+    generate_prepared(state, report_type, reference, scope, true)
+}
+
+fn generate_prepared(
+    state: &DatabaseState,
+    report_type: &str,
+    reference: NaiveDate,
+    scope: &str,
+    refresh: bool,
+) -> Result<ReportRecord, String> {
+    let scope = scope.trim();
+    if scope.contains(['\n', '\r']) || scope.chars().count() > 260 {
+        return Err("项目名称无效。".into());
+    }
     let (start, end) = report_period(report_type, reference)?;
     let start_text = start.format("%Y-%m-%d").to_string();
     let end_text = end.format("%Y-%m-%d").to_string();
-    let work_summary = worktime::summary_for_range(state, &start_text, &end_text, true)?;
+    let work_summary =
+        worktime::summary_for_project(state, &start_text, &end_text, refresh, Some(scope))?;
     let mut connection = state.connect()?;
-
-    let existing: Option<ReportRecord> = connection
-        .query_row(
-            "SELECT id,report_type,period_start,period_end,title,content_markdown,ai_summary,status,created_at,updated_at
-             FROM reports WHERE report_type=?1 AND period_start=?2 AND period_end=?3 ORDER BY updated_at DESC LIMIT 1",
-            params![report_type, start_text, end_text],
-            |row| Ok(ReportRecord { id: row.get(0)?, report_type: row.get(1)?, period_start: row.get(2)?, period_end: row.get(3)?, title: row.get(4)?, content_markdown: row.get(5)?, ai_summary: row.get(6)?, status: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)? }),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
+    project_identity::register_project_lookup(&connection)?;
+    let identities = project_identity::ProjectIdentityMap::load(&connection)?;
+    let existing = editor::by_period(&connection, report_type, &start_text, &end_text, scope)?;
     if existing
         .as_ref()
         .is_some_and(|report| report.status == "locked")
@@ -1245,7 +1270,7 @@ fn generate_for_date(
                AND ((planned_date BETWEEN ?1 AND ?2)
                 OR (week_start BETWEEN ?1 AND ?2)
                 OR (start_date <= ?2 AND end_date >= ?1)
-                OR (substr(completed_at,1,10) BETWEEN ?1 AND ?2))
+                OR (date(completed_at,'localtime') BETWEEN ?1 AND ?2))
              ORDER BY priority,status,updated_at DESC",
             )
             .map_err(|error| error.to_string())?;
@@ -1263,7 +1288,7 @@ fn generate_for_date(
             .map_err(|error| error.to_string())?
     };
     for task in &mut tasks {
-        task.project = project_identity::canonical_project_name(&connection, &task.project, "");
+        task.project = identities.canonical_name(&task.project, &task.project);
     }
     let tapd_facts_raw = {
         let mut statement = connection
@@ -1301,26 +1326,21 @@ fn generate_for_date(
         .map(
             |(title, workspace_name, repository_path, completed, status_label)| TaskFact {
                 title: format!("TAPD 缺陷：{title}"),
-                project: project_identity::canonical_project_name(
-                    &connection,
-                    &workspace_name,
-                    &repository_path,
-                ),
+                project: identities.canonical_name(&workspace_name, &repository_path),
                 status: if completed { "done" } else { "doing" }.into(),
                 note: status_label,
             },
         )
         .collect::<Vec<_>>();
     tasks.extend(tapd_facts);
+    if !scope.is_empty() {
+        tasks.retain(|task| task.project == scope)
+    }
     let (_token_conversation_count, total_tokens): (i64, i64) = connection.query_row(
-        "WITH ordered AS (
-           SELECT conversation_id,event_time,
-             MAX(total_tokens-LAG(total_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) AS total_delta
-           FROM token_events WHERE event_time IS NOT NULL
-         )
-         SELECT COUNT(DISTINCT conversation_id),COALESCE(SUM(total_delta),0)
-         FROM ordered WHERE date(event_time,'localtime') BETWEEN ?1 AND ?2",
-        params![start_text, end_text],
+        "SELECT COUNT(DISTINCT conversation_id),COALESCE(SUM(total_delta),0)
+         FROM token_deltas d JOIN conversations c ON d.conversation_id=c.id WHERE date(event_time,'localtime') BETWEEN ?1 AND ?2
+         AND (?3='' OR workspace_project(COALESCE(NULLIF(c.project_override,''),c.cwd),COALESCE(NULLIF(c.project_override,''),c.cwd))=?3)",
+        params![start_text,end_text,scope],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(|error| error.to_string())?;
     let (conversations, message_count) = {
@@ -1329,10 +1349,11 @@ fn generate_for_date(
                COALESCE(c.cwd,''),c.archived,date(m.event_time,'localtime'),m.role,m.content
              FROM conversation_messages m JOIN conversations c ON c.id=m.conversation_id
              WHERE m.event_time IS NOT NULL AND date(m.event_time,'localtime') BETWEEN ?1 AND ?2
+               AND (?3='' OR workspace_project(COALESCE(NULLIF(c.project_override,''),c.cwd),COALESCE(NULLIF(c.project_override,''),c.cwd))=?3)
              ORDER BY date(m.event_time,'localtime'),m.event_time,m.source_index",
         ).map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map(params![start_text, end_text], |row| {
+            .query_map(params![start_text, end_text, scope], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1357,11 +1378,7 @@ fn generate_for_date(
                 facts.push(ConversationFact {
                     id: id.clone(),
                     date: date.clone(),
-                    project: project_identity::canonical_project_name(
-                        &connection,
-                        &project,
-                        &source_path,
-                    ),
+                    project: identities.canonical_name(&project, &project),
                     source_path: source_path.clone(),
                     archived,
                     requests: Vec::new(),
@@ -1424,11 +1441,10 @@ fn generate_for_date(
             .map_err(|error| error.to_string())?
     };
     for fact in &mut git_facts {
-        fact.project = project_identity::canonical_project_name(
-            &connection,
-            &fact.project,
-            &fact.repository_path,
-        );
+        fact.project = identities.canonical_name(&fact.project, &fact.repository_path);
+    }
+    if !scope.is_empty() {
+        git_facts.retain(|fact| fact.project == scope)
     }
     let valuable_git = git_facts
         .iter()
@@ -1440,7 +1456,7 @@ fn generate_for_date(
     let mut tests = {
         let mut statement = connection
             .prepare(
-                "SELECT project,menu_name,mode,status,date(started_at,'localtime'),error_message
+                "SELECT workspace_project(project,project_path),menu_name,mode,status,date(started_at,'localtime'),error_message
                  FROM test_runs
                  WHERE date(started_at,'localtime') BETWEEN ?1 AND ?2
                  ORDER BY started_at DESC",
@@ -1461,11 +1477,23 @@ fn generate_for_date(
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?
     };
-    for test in &mut tests {
-        test.project = project_identity::canonical_project_name(&connection, &test.project, "");
+    let mut publishes = publish_facts(&connection, &start_text, &end_text)?;
+    let mut title = report_title(report_type, reference);
+    if !scope.is_empty() {
+        tests.retain(|fact| fact.project == scope);
+        publishes.retain(|fact| fact.project == scope);
+        if tasks.is_empty()
+            && tests.is_empty()
+            && publishes.is_empty()
+            && git_facts.is_empty()
+            && conversations.is_empty()
+            && total_tokens == 0
+            && work_summary.total_minutes == 0
+        {
+            return Err("当前项目在该周期没有可用依据，未生成空报告。".into());
+        }
+        title = format!("{scope} · {title}");
     }
-
-    let title = report_title(report_type, reference);
     let content = add_test_section(
         add_work_time_section(
             build_content(
@@ -1490,12 +1518,13 @@ fn generate_for_date(
         report_type,
         &tests,
     );
-    let content = add_publish_section(
-        content,
-        &publish_facts(&connection, &start_text, &end_text)?,
-    );
+    let content = add_publish_section(content, &publishes);
     let now = Utc::now().to_rfc3339();
     let record = ReportRecord {
+        project: scope.into(),
+        manual: false,
+        has_candidate: false,
+        has_draft: false,
         id: existing
             .as_ref()
             .map(|report| report.id.clone())
@@ -1513,47 +1542,24 @@ fn generate_for_date(
             .unwrap_or_else(|| now.clone()),
         updated_at: now,
     };
-    save_report_record(&mut connection, &record)?;
-    Ok(record)
-}
-
-fn save_report_record(
-    connection: &mut rusqlite::Connection,
-    report: &ReportRecord,
-) -> Result<(), String> {
-    connection.execute(
-        "INSERT INTO reports(id,report_type,period_start,period_end,title,content_markdown,ai_summary,status,created_at,updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-         ON CONFLICT(id) DO UPDATE SET title=excluded.title,content_markdown=excluded.content_markdown,ai_summary=excluded.ai_summary,status=excluded.status,updated_at=excluded.updated_at",
-        params![report.id,report.report_type,report.period_start,report.period_end,report.title,report.content_markdown,report.ai_summary,report.status,report.created_at,report.updated_at],
-    ).map_err(|error| error.to_string())?;
-    Ok(())
+    editor::generated(
+        &mut connection,
+        &record,
+        existing.as_ref().map(|r| r.updated_at.as_str()),
+    )
 }
 
 #[tauri::command]
-pub fn list_reports(state: tauri::State<'_, DatabaseState>) -> Result<Vec<ReportRecord>, String> {
-    let connection = state.connect()?;
-    let mut statement = connection.prepare(
-        "SELECT id,report_type,period_start,period_end,title,content_markdown,ai_summary,status,created_at,updated_at FROM reports ORDER BY period_start DESC, updated_at DESC",
-    ).map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(ReportRecord {
-                id: row.get(0)?,
-                report_type: row.get(1)?,
-                period_start: row.get(2)?,
-                period_end: row.get(3)?,
-                title: row.get(4)?,
-                content_markdown: row.get(5)?,
-                ai_summary: row.get(6)?,
-                status: row.get(7)?,
-                created_at: row.get(8)?,
-                updated_at: row.get(9)?,
-            })
-        })
-        .map_err(|error| error.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
+pub async fn list_reports(
+    state: tauri::State<'_, DatabaseState>,
+    query: Option<editor::ListQuery>,
+) -> Result<Vec<editor::ListItem>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        editor::list(&*state.connect()?, query.unwrap_or_default())
+    })
+    .await
+    .map_err(|_| "报告列表读取中断，请重试。".to_string())?
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1572,11 +1578,13 @@ fn report_sources_for_state(
     report_id: &str,
 ) -> Result<Vec<ReportSource>, String> {
     let connection = state.connect()?;
-    let (start, end): (String, String) = connection
+    project_identity::register_project_lookup(&connection)?;
+    let identities = project_identity::ProjectIdentityMap::load(&connection)?;
+    let (start, end, scope): (String, String, String) = connection
         .query_row(
-            "SELECT period_start,period_end FROM reports WHERE id=?1",
+            "SELECT period_start,period_end,project FROM reports WHERE id=?1",
             [&report_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|error| error.to_string())?;
     let mut sources = Vec::new();
@@ -1609,7 +1617,7 @@ fn report_sources_for_state(
                 kind: "Codex 对话".to_string(),
                 id,
                 title,
-                project: project_identity::canonical_project_name(&connection, &cwd, &cwd),
+                project: identities.canonical_name(&cwd, &cwd),
                 date,
                 detail: if archived {
                     "归档对话".to_string()
@@ -1625,7 +1633,7 @@ fn report_sources_for_state(
              FROM git_commits gc JOIN git_repositories gr ON gr.path=gc.repository_path
              WHERE date(gc.committed_at,'localtime') BETWEEN ?1 AND ?2
                AND (gr.user_name='' OR lower(trim(gc.author_name))=lower(trim(gr.user_name)))
-             ORDER BY gc.committed_at DESC LIMIT 100",
+             ORDER BY gc.committed_at DESC,gc.commit_hash",
         )
         .map_err(|error| error.to_string())?;
     let commits = statement
@@ -1633,11 +1641,8 @@ fn report_sources_for_state(
             Ok(ReportSource {
                 kind: "Git 提交".to_string(),
                 id: row.get(0)?,
-                project: project_identity::canonical_project_name(
-                    &connection,
-                    &row.get::<_, String>(1)?,
-                    &row.get::<_, String>(1)?,
-                ),
+                project: identities
+                    .canonical_name(&row.get::<_, String>(1)?, &row.get::<_, String>(1)?),
                 title: row.get(2)?,
                 date: row.get(3)?,
                 detail: format!(
@@ -1657,13 +1662,13 @@ fn report_sources_for_state(
     let mut statement = connection
         .prepare(
             "SELECT id,title,project,
-                    COALESCE(substr(completed_at,1,10),planned_date,week_start,start_date,substr(updated_at,1,10)),status
+                    COALESCE(date(completed_at,'localtime'),planned_date,week_start,start_date,substr(updated_at,1,10)),status
              FROM tasks
-             WHERE (planned_date BETWEEN ?1 AND ?2)
+             WHERE status NOT IN ('draft','cancelled') AND ((planned_date BETWEEN ?1 AND ?2)
                 OR (week_start BETWEEN ?1 AND ?2)
                 OR (start_date <= ?2 AND end_date >= ?1)
-                OR (substr(completed_at,1,10) BETWEEN ?1 AND ?2)
-             ORDER BY updated_at DESC LIMIT 100",
+                OR (date(completed_at,'localtime') BETWEEN ?1 AND ?2))
+             ORDER BY updated_at DESC,id",
         )
         .map_err(|error| error.to_string())?;
     let tasks = statement
@@ -1672,11 +1677,7 @@ fn report_sources_for_state(
                 kind: "任务".to_string(),
                 id: row.get(0)?,
                 title: row.get(1)?,
-                project: project_identity::canonical_project_name(
-                    &connection,
-                    &row.get::<_, String>(2)?,
-                    "",
-                ),
+                project: identities.canonical_name(&row.get::<_, String>(2)?, ""),
                 date: row.get(3)?,
                 detail: row.get(4)?,
             })
@@ -1689,9 +1690,9 @@ fn report_sources_for_state(
 
     let mut statement = connection
         .prepare(
-            "SELECT id,menu_name,project,date(started_at,'localtime'),mode,status,error_message
+            "SELECT id,menu_name,workspace_project(project,project_path),date(started_at,'localtime'),mode,status,error_message
              FROM test_runs WHERE date(started_at,'localtime') BETWEEN ?1 AND ?2
-             ORDER BY started_at DESC LIMIT 100",
+             ORDER BY started_at DESC,id",
         )
         .map_err(|error| error.to_string())?;
     let tests = statement
@@ -1718,11 +1719,7 @@ fn report_sources_for_state(
                 kind: "测试".to_string(),
                 id: row.get(0)?,
                 title: row.get(1)?,
-                project: project_identity::canonical_project_name(
-                    &connection,
-                    &row.get::<_, String>(2)?,
-                    "",
-                ),
+                project: row.get(2)?,
                 date: row.get(3)?,
                 detail,
             })
@@ -1738,7 +1735,7 @@ fn report_sources_for_state(
             "SELECT w.item_key,w.title,p.workspace_name,p.repository_path,date(w.modified_at),w.status_label,w.priority
              FROM tapd_work_items w JOIN tapd_projects p ON p.workspace_id=w.workspace_id
              WHERE w.item_type='bug' AND date(w.modified_at) BETWEEN ?1 AND ?2
-             ORDER BY w.modified_at DESC LIMIT 100",
+             ORDER BY w.modified_at DESC,w.item_key",
         )
         .map_err(|error| error.to_string())?;
     let tapd_items = statement
@@ -1751,11 +1748,7 @@ fn report_sources_for_state(
                 kind: "TAPD 缺陷".to_string(),
                 id: row.get(0)?,
                 title: row.get(1)?,
-                project: project_identity::canonical_project_name(
-                    &connection,
-                    &workspace_name,
-                    &repository_path,
-                ),
+                project: identities.canonical_name(&workspace_name, &repository_path),
                 date: row.get(4)?,
                 detail: if priority.trim().is_empty() {
                     status
@@ -1787,7 +1780,15 @@ fn report_sources_for_state(
                 ),
             }),
     );
-    sources.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.kind.cmp(&b.kind)));
+    if !scope.is_empty() {
+        sources.retain(|source| source.project == scope)
+    }
+    sources.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     Ok(sources)
 }
 
@@ -1798,7 +1799,7 @@ fn historical_activity_dates(state: &DatabaseState) -> Result<Vec<NaiveDate>, St
             "SELECT activity_date FROM (
                SELECT DISTINCT date(event_time,'localtime') AS activity_date FROM conversation_messages WHERE event_time IS NOT NULL
                UNION
-               SELECT DISTINCT date(event_time,'localtime') AS activity_date FROM token_events WHERE event_time IS NOT NULL
+               SELECT DISTINCT date(event_time,'localtime') AS activity_date FROM token_deltas WHERE event_time IS NOT NULL
                UNION
                SELECT DISTINCT date(finished_at,'localtime') AS activity_date FROM jenkins_publish_records
                  WHERE finished_at IS NOT NULL AND status IN ('success','failed','aborted')
@@ -1816,11 +1817,94 @@ fn historical_activity_dates(state: &DatabaseState) -> Result<Vec<NaiveDate>, St
     .collect()
 }
 
+type DaySignatures = BTreeMap<NaiveDate, u64>;
+
+// 只把本地证据摘要写入 app_meta。用户稿、本次运行时间和自动整理的时间戳不作为新证据。
+fn source_days(state: &DatabaseState) -> Result<DaySignatures, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let db = state.connect()?;
+    let mut defaults = DefaultHasher::new();
+    HISTORY_SUMMARY_VERSION.hash(&mut defaults);
+    db.query_row(
+        "SELECT COALESCE((SELECT value FROM app_meta WHERE key='work_session_gap_minutes'),'45')",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .map_err(|e| e.to_string())?
+    .hash(&mut defaults);
+    let profiles = project_identity::project_profiles(&db)?;
+    for p in profiles {
+        (&p.id, &p.display_name, &p.repository_path, &p.aliases).hash(&mut defaults)
+    }
+    let mut stmt=db.prepare(
+        "SELECT day,kind,fact FROM (
+          SELECT date(m.event_time,'localtime') day, 'message' kind,
+            json_array(c.id,c.cwd,c.archived,c.project_override,c.source_modified_ns,c.source_size,COUNT(*),MAX(m.event_time)) fact
+            FROM conversation_messages m JOIN conversations c ON c.id=m.conversation_id GROUP BY 1,c.id
+          UNION ALL SELECT date(d.event_time,'localtime'),'token',
+            json_array(c.id,c.project_override,c.cwd,SUM(d.total_delta)) FROM token_deltas d JOIN conversations c ON c.id=d.conversation_id GROUP BY 1,c.id
+          UNION ALL SELECT date(gc.committed_at,'localtime'),'git',json_array(gc.repository_path,gc.commit_hash,gr.user_name)
+            FROM git_commits gc JOIN git_repositories gr ON gr.path=gc.repository_path
+          UNION ALL SELECT date(finished_at,'localtime'),'release',json_array(id,status,job_full_name,branch,build_number)
+            FROM jenkins_publish_records WHERE status IN ('success','failed','aborted')
+          UNION ALL SELECT date(started_at,'localtime'),'test',json_array(id,project,status,finished_at) FROM test_runs
+          UNION ALL SELECT date(modified_at),'tapd',json_array(item_key,status,title,modified_at) FROM tapd_work_items WHERE item_type='bug'
+          UNION ALL SELECT date(updated_at,'localtime'),'knowledge',json_array(id,project,updated_at) FROM knowledge_items
+          UNION ALL SELECT date,'manual',json_array(id,project,duration_minutes,start_time,end_time,updated_at) FROM work_sessions WHERE source='manual'
+          UNION ALL SELECT date(updated_at,'localtime'),'task',json_array(id,project,status,updated_at) FROM tasks
+          UNION ALL SELECT planned_date,'plan',json_array(id,project,status,updated_at) FROM tasks
+          UNION ALL SELECT week_start,'plan-week',json_array(id,project,status,updated_at) FROM tasks
+          UNION ALL SELECT date(completed_at,'localtime'),'done',json_array(id,project,status,updated_at) FROM tasks
+        ) WHERE day IS NOT NULL ORDER BY day,kind,fact").map_err(|e|e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut days = BTreeMap::<NaiveDate, DefaultHasher>::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let day: String = row.get(0).map_err(|e| e.to_string())?;
+        let Ok(date) = NaiveDate::parse_from_str(&day, "%Y-%m-%d") else {
+            continue;
+        };
+        let entry = days.entry(date).or_insert_with(|| defaults.clone());
+        let kind: String = row.get(1).map_err(|e| e.to_string())?;
+        let fact: String = row.get(2).map_err(|e| e.to_string())?;
+        (kind, fact).hash(entry);
+    }
+    Ok(days
+        .into_iter()
+        .map(|(d, hash)| (d, hash.finish()))
+        .collect())
+}
+
+fn changed_weeks(before: &DaySignatures, after: &DaySignatures) -> HashSet<NaiveDate> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|d| before.get(*d) != after.get(*d))
+        .map(|day| *day - Duration::days(day.weekday().num_days_from_monday().into()))
+        .collect()
+}
+
+fn previous_days(db: &rusqlite::Connection) -> Result<DaySignatures, String> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM app_meta WHERE key='report_day_signatures_v3'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(raw
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default())
+}
+
 fn rebuild_historical_reports_with_scan(
     state: &DatabaseState,
     scan: codex::CodexScanSummary,
+    previous: DaySignatures,
+    current: DaySignatures,
 ) -> Result<HistoricalReportSummary, String> {
     let dates = historical_activity_dates(state)?;
+    let weeks = changed_weeks(&previous, &current);
     let mut week_starts = dates
         .iter()
         .map(|date| *date - Duration::days(date.weekday().num_days_from_monday().into()))
@@ -1856,38 +1940,51 @@ fn rebuild_historical_reports_with_scan(
         first_date,
         last_date,
     };
-    for date in dates {
-        match report_status(state, "daily", date)? {
-            Some(status) if status == "locked" => {
+    // 整理区间预先估算一次，生成每份报告时不再重复扫描所有项目目录。
+    let affected = week_starts
+        .iter()
+        .copied()
+        .filter(|week| weeks.contains(week))
+        .collect::<Vec<_>>();
+    if let (Some(first), Some(last)) = (affected.first(), affected.last()) {
+        worktime::rebuild_estimated_sessions(
+            state,
+            &first.to_string(),
+            &(*last + Duration::days(6)).to_string(),
+        )?;
+    }
+    for (kind, periods) in [("daily", dates), ("weekly", week_starts)] {
+        for day in periods {
+            let week = day - Duration::days(day.weekday().num_days_from_monday().into());
+            if !weeks.contains(&week)
+                || (kind == "daily" && previous.get(&day) == current.get(&day))
+            {
+                summary.existing_skipped += 1;
+                continue;
+            }
+            let status = report_status(state, kind, day)?;
+            if status.as_deref() == Some("locked") {
                 summary.existing_skipped += 1;
                 summary.locked_skipped += 1;
+                continue;
             }
-            Some(_) => {
-                generate_for_date(state, "daily", date)?;
-                summary.daily_updated += 1;
-            }
-            None => {
-                generate_for_date(state, "daily", date)?;
-                summary.daily_generated += 1;
+            generate_prepared(state, kind, day, "", false)?;
+            match (kind, status.is_some()) {
+                ("daily", true) => summary.daily_updated += 1,
+                ("daily", false) => summary.daily_generated += 1,
+                (_, true) => summary.weekly_updated += 1,
+                (_, false) => summary.weekly_generated += 1,
             }
         }
     }
-    for start in week_starts {
-        match report_status(state, "weekly", start)? {
-            Some(status) if status == "locked" => {
-                summary.existing_skipped += 1;
-                summary.locked_skipped += 1;
-            }
-            Some(_) => {
-                generate_for_date(state, "weekly", start)?;
-                summary.weekly_updated += 1;
-            }
-            None => {
-                generate_for_date(state, "weekly", start)?;
-                summary.weekly_generated += 1;
-            }
-        }
-    }
+    state
+        .connect()?
+        .execute(
+            "INSERT INTO app_meta(key,value) VALUES('report_day_signatures_v3',?1)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [serde_json::to_string(&current).map_err(|e| e.to_string())?],
+        )
+        .map_err(|e| e.to_string())?;
     state
         .connect()?
         .execute(
@@ -1904,7 +2001,8 @@ fn backfill_historical_reports_for_state(
 ) -> Result<HistoricalReportSummary, String> {
     let scan = codex::scan_codex_sessions_for_state(state)?;
     let _ = git::scan_git_repositories_for_state(state);
-    rebuild_historical_reports_with_scan(state, scan)
+    project_identity::sync_project_profiles_for_state(state)?;
+    rebuild_historical_reports_with_scan(state, scan, DaySignatures::new(), source_days(state)?)
 }
 
 pub fn sync_history_if_sources_changed(
@@ -1912,27 +2010,15 @@ pub fn sync_history_if_sources_changed(
 ) -> Result<Option<HistoricalReportSummary>, String> {
     let scan = codex::scan_codex_sessions_for_state(state)?;
     let _ = git::scan_git_repositories_for_state(state);
-    if !scan.error_details.is_empty() {
-        eprintln!(
-            "Codex 历史扫描存在未导入文件：{}",
-            scan.error_details.join("；")
-        );
-    }
-    let current_version = state
-        .connect()?
-        .query_row(
-            "SELECT value FROM app_meta WHERE key='history_summary_version'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    if scan.conversations_imported == 0
-        && current_version.as_deref() == Some(HISTORY_SUMMARY_VERSION)
-    {
+    project_identity::sync_project_profiles_for_state(state)?;
+    let db = state.connect()?;
+    let previous = previous_days(&db)?;
+    drop(db);
+    let current = source_days(state)?;
+    if current == previous {
         return Ok(None);
     }
-    rebuild_historical_reports_with_scan(state, scan).map(Some)
+    rebuild_historical_reports_with_scan(state, scan, previous, current).map(Some)
 }
 
 #[tauri::command]
@@ -1941,7 +2027,9 @@ pub async fn backfill_historical_reports(
 ) -> Result<HistoricalReportSummary, String> {
     let database = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let summary = backfill_historical_reports_for_state(&database)?;
+        let summary = crate::diagnostics::run_task("history-sync", "历史记录同步", || {
+            backfill_historical_reports_for_state(&database)
+        })?;
         crate::knowledge::sync_knowledge_for_state(&database)?;
         crate::suggestions::sync_task_suggestions_for_state(&database)?;
         Ok(summary)
@@ -1962,8 +2050,8 @@ pub fn history_coverage(state: tauri::State<'_, DatabaseState>) -> Result<Histor
     let (conversations, archived_conversations, messages, daily_reports, weekly_reports):
         (i64, i64, i64, i64, i64) = state.connect()?.query_row(
             "SELECT COUNT(*),COALESCE(SUM(archived),0),(SELECT COUNT(*) FROM conversation_messages),
-              (SELECT COUNT(*) FROM reports WHERE report_type='daily'),
-              (SELECT COUNT(*) FROM reports WHERE report_type='weekly') FROM conversations",
+              (SELECT COUNT(*) FROM reports WHERE project='' AND report_type='daily'),
+              (SELECT COUNT(*) FROM reports WHERE project='' AND report_type='weekly') FROM conversations",
             [],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
         ).map_err(|error| error.to_string())?;
@@ -1985,10 +2073,18 @@ pub async fn daily_activity(
     state: tauri::State<'_, DatabaseState>,
     start_date: String,
     end_date: String,
+    project: Option<String>,
+    refresh: Option<bool>,
 ) -> Result<Vec<DailyActivity>, String> {
     let database = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        daily_activity_for_state(&database, &start_date, &end_date)
+        daily_activity_for_state(
+            &database,
+            &start_date,
+            &end_date,
+            project.as_deref().unwrap_or_default(),
+            refresh.unwrap_or(true),
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1998,60 +2094,73 @@ fn daily_activity_for_state(
     state: &DatabaseState,
     start_date: &str,
     end_date: &str,
+    project: &str,
+    refresh: bool,
 ) -> Result<Vec<DailyActivity>, String> {
     NaiveDate::parse_from_str(start_date, "%Y-%m-%d").map_err(|error| error.to_string())?;
     NaiveDate::parse_from_str(end_date, "%Y-%m-%d").map_err(|error| error.to_string())?;
-    let work_summary = worktime::summary_for_range(state, start_date, end_date, true)?;
+    if start_date > end_date {
+        return Err("开始日期不能晚于结束日期。".into());
+    }
+    let work_summary =
+        worktime::summary_for_project(state, start_date, end_date, refresh, Some(project))?;
     let connection = state.connect()?;
+    project_identity::register_project_lookup(&connection)?;
     let mut statement = connection
         .prepare(
             "WITH RECURSIVE dates(day) AS (
                SELECT date(?1) UNION ALL SELECT date(day,'+1 day') FROM dates WHERE day < date(?2)
-             ), token_ordered AS (
-               SELECT conversation_id,event_time,
-                 MAX(input_tokens-LAG(input_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) input_delta,
-                 MAX(cached_input_tokens-LAG(cached_input_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) cached_delta,
-                 MAX(output_tokens-LAG(output_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) output_delta,
-                 MAX(reasoning_output_tokens-LAG(reasoning_output_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) reasoning_delta,
-                 MAX(total_tokens-LAG(total_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) total_delta
-               FROM token_events WHERE event_time IS NOT NULL
              ), tokens AS (
                SELECT date(event_time,'localtime') day,SUM(input_delta) input_tokens,SUM(cached_delta) cached_tokens,
                  SUM(output_delta) output_tokens,SUM(reasoning_delta) reasoning_tokens,SUM(total_delta) total_tokens
-               FROM token_ordered GROUP BY date(event_time,'localtime')
+               FROM token_deltas d JOIN conversations c ON c.id=d.conversation_id
+               WHERE date(d.event_time,'localtime') BETWEEN ?1 AND ?2
+                 AND (?3='' OR workspace_project(COALESCE(NULLIF(c.project_override,''),c.cwd),COALESCE(NULLIF(c.project_override,''),c.cwd))=?3) GROUP BY day
              ), messages AS (
                SELECT date(m.event_time,'localtime') day,COUNT(DISTINCT m.conversation_id) conversations,
                  COUNT(DISTINCT CASE WHEN c.archived=1 THEN m.conversation_id END) archived_conversations,COUNT(*) messages,
                  SUM(m.role='user') user_messages,SUM(m.role='assistant') assistant_messages
                FROM conversation_messages m JOIN conversations c ON c.id=m.conversation_id
-               WHERE m.event_time IS NOT NULL GROUP BY date(m.event_time,'localtime')
+               WHERE date(m.event_time,'localtime') BETWEEN ?1 AND ?2
+                 AND (?3='' OR workspace_project(COALESCE(NULLIF(c.project_override,''),c.cwd),COALESCE(NULLIF(c.project_override,''),c.cwd))=?3) GROUP BY date(m.event_time,'localtime')
              ), commits AS (
                SELECT date(gc.committed_at,'localtime') day,COUNT(*) commits
                FROM git_commits gc JOIN git_repositories gr ON gr.path=gc.repository_path
-               WHERE gr.user_name='' OR lower(trim(gc.author_name))=lower(trim(gr.user_name))
+               WHERE (gr.user_name='' OR lower(trim(gc.author_name))=lower(trim(gr.user_name)))
+                 AND date(gc.committed_at,'localtime') BETWEEN ?1 AND ?2 AND (?3='' OR workspace_project(gr.name,gc.repository_path)=?3)
                GROUP BY date(gc.committed_at,'localtime')
+             ), other AS (
+               SELECT event_day,SUM(kind='test') tests,SUM(kind='test' AND ok) passed,
+                 SUM(kind='task') tasks,SUM(kind='knowledge') knowledge,SUM(kind='release') publications,
+                 SUM(kind='release' AND ok) succeeded,SUM(kind='content') ideas,SUM(kind='quick') captures,SUM(kind='video') videos
+               FROM (
+                 SELECT date(started_at,'localtime') event_day,'test' kind,status='passed' ok FROM test_runs
+                 WHERE ?3='' OR workspace_project(project,project_path)=?3
+                 UNION ALL SELECT date(updated_at,'localtime'),'task',1 FROM tasks
+                 WHERE ?3='' OR workspace_project(project,project)=?3
+                 UNION ALL SELECT date(updated_at,'localtime'),'knowledge',1 FROM knowledge_items
+                 WHERE ?3='' OR workspace_project(project,project)=?3
+                 UNION ALL SELECT date(finished_at,'localtime'),'release',status='success' FROM jenkins_publish_records
+                 WHERE status IN ('success','failed','aborted') AND (?3='' OR workspace_project(job_full_name,job_name)=?3)
+                 UNION ALL SELECT idea_date,'content',1 FROM content_ideas WHERE ?3=''
+                 UNION ALL SELECT date(created_at,'localtime'),'quick',1 FROM quick_captures WHERE ?3=''
+                 UNION ALL SELECT date(completed_at,'localtime'),'video',1 FROM video_jobs WHERE status='complete' AND ?3=''
+               ) WHERE event_day BETWEEN ?1 AND ?2 GROUP BY event_day
              )
              SELECT dates.day,COALESCE(messages.conversations,0),COALESCE(messages.archived_conversations,0),COALESCE(messages.messages,0),COALESCE(messages.user_messages,0),
                COALESCE(messages.assistant_messages,0),COALESCE(tokens.input_tokens,0),COALESCE(tokens.cached_tokens,0),
                COALESCE(tokens.output_tokens,0),COALESCE(tokens.reasoning_tokens,0),COALESCE(tokens.total_tokens,0),
-               COALESCE(commits.commits,0),
-               (SELECT COUNT(*) FROM content_ideas WHERE idea_date=dates.day),
-               (SELECT id FROM reports WHERE report_type='daily' AND period_start=dates.day LIMIT 1),
-               (SELECT id FROM reports WHERE report_type='weekly' AND dates.day BETWEEN period_start AND period_end LIMIT 1),
-               (SELECT COUNT(*) FROM test_runs WHERE date(started_at,'localtime')=dates.day),
-               (SELECT COUNT(*) FROM test_runs WHERE date(started_at,'localtime')=dates.day AND status='passed'),
-               (SELECT COUNT(*) FROM knowledge_items WHERE date(updated_at,'localtime')=dates.day),
-                (SELECT COUNT(*) FROM tasks WHERE date(updated_at,'localtime')=dates.day),
-                (SELECT COUNT(*) FROM quick_captures WHERE date(created_at,'localtime')=dates.day),
-                (SELECT COUNT(*) FROM video_jobs WHERE status='complete' AND date(completed_at,'localtime')=dates.day),
-                (SELECT COUNT(*) FROM jenkins_publish_records WHERE status IN ('success','failed','aborted') AND date(finished_at,'localtime')=dates.day),
-                (SELECT COUNT(*) FROM jenkins_publish_records WHERE status='success' AND date(finished_at,'localtime')=dates.day)
+               COALESCE(commits.commits,0), COALESCE(other.ideas,0),
+               (SELECT id FROM reports WHERE report_type='daily' AND period_start=dates.day AND project=?3 ORDER BY updated_at DESC,id LIMIT 1),
+               (SELECT id FROM reports WHERE report_type='weekly' AND dates.day BETWEEN period_start AND period_end AND project=?3 ORDER BY updated_at DESC,id LIMIT 1),
+               COALESCE(other.tests,0),COALESCE(other.passed,0),COALESCE(other.knowledge,0),COALESCE(other.tasks,0),
+               COALESCE(other.captures,0),COALESCE(other.videos,0),COALESCE(other.publications,0),COALESCE(other.succeeded,0)
              FROM dates LEFT JOIN messages ON messages.day=dates.day LEFT JOIN tokens ON tokens.day=dates.day
-               LEFT JOIN commits ON commits.day=dates.day ORDER BY dates.day",
+               LEFT JOIN commits ON commits.day=dates.day LEFT JOIN other ON other.event_day=dates.day ORDER BY dates.day",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map(params![start_date, end_date], |row| {
+        .query_map(params![start_date, end_date, project], |row| {
             Ok(DailyActivity {
                 date: row.get(0)?,
                 conversation_count: row.get(1)?,
@@ -2103,6 +2212,118 @@ fn daily_activity_for_state(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn source_changes_only_revisit_the_affected_day_and_week() {
+        let dir = std::env::temp_dir().join(format!("report-days-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::database::DatabaseState::new(dir.join("test.db")).unwrap();
+        let db = state.connect().unwrap();
+        db.execute_batch("INSERT INTO conversations(id,source_file,imported_at) VALUES('sample','file','now');
+            INSERT INTO conversation_messages(conversation_id,source_index,event_time,role,content) VALUES
+            ('sample',0,'2026-06-01T05:00:00Z','user','演示需求一'),('sample',1,'2026-06-29T05:00:00Z','user','演示需求二');").unwrap();
+        let first = super::source_days(&state).unwrap();
+        let init = super::rebuild_historical_reports_with_scan(
+            &state,
+            Default::default(),
+            Default::default(),
+            first.clone(),
+        )
+        .unwrap();
+        assert_eq!((init.daily_generated, init.weekly_generated), (2, 2));
+        assert_eq!(super::previous_days(&db).unwrap(), first);
+        assert_eq!(super::source_days(&state).unwrap(), first);
+        db.execute_batch("INSERT INTO work_sessions(id,date,start_time,end_time,duration_minutes,project,work_type,source,note,created_at,updated_at)
+            VALUES('new','2026-06-29','13:00','14:00',60,'sample','开发','manual','','now','now');").unwrap();
+        let second = super::source_days(&state).unwrap();
+        let updates =
+            super::rebuild_historical_reports_with_scan(&state, Default::default(), first, second)
+                .unwrap();
+        assert_eq!(
+            (
+                updates.daily_updated,
+                updates.weekly_updated,
+                updates.existing_skipped
+            ),
+            (1, 1, 2)
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn daily_scope_separates_coincident_projects_and_keeps_manual_overlap_global() {
+        let directory =
+            std::env::temp_dir().join(format!("workbench-scoped-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let state = crate::database::DatabaseState::new(directory.join("test.sqlite3")).unwrap();
+        let db = state.connect().unwrap();
+        db.execute_batch("INSERT INTO project_profiles(id,display_name,repository_path,aliases_json,created_at,updated_at)
+          VALUES('a','甲','X:/client','[\"A\"]','now','now'),('b','乙','X:/app','[\"B\"]','now','now');
+          INSERT INTO work_sessions(id,date,start_time,end_time,duration_minutes,project,work_type,source,note,created_at,updated_at) VALUES
+          ('w1','2026-08-01','08:00','10:00',120,'A','开发','estimated','','now','now'),
+          ('w2','2026-08-01','10:00','13:00',180,'B','开发','estimated','','now','now');
+          INSERT INTO git_repositories(path,name,last_scanned_at) VALUES('X:/client','client','now'),('X:/app','app','now');
+          INSERT INTO git_commits(repository_path,commit_hash,committed_at,subject) VALUES
+          ('X:/client','11','2026-08-01T04:00:00Z','新增甲专用统计页面'),('X:/app','22','2026-08-01T04:00:00Z','新增乙专用统计页面');
+          INSERT INTO conversations(id,source_file,cwd,imported_at) VALUES('a','a','X:/client/sub','now'),('b','b','X:/app','now');
+          INSERT INTO token_events(conversation_id,total_tokens,event_time) VALUES
+          ('a',17,'2026-08-01T04:00:00Z'),('b',49,'2026-08-01T04:00:00Z');
+          INSERT INTO token_deltas SELECT * FROM valid_token_deltas;
+          INSERT INTO test_runs(id,menu_id,project,menu_name,mode,status,started_at) VALUES
+          ('1','one','A','甲校验','local','passed','2026-08-01T04:00:00Z'),('2','two','B','乙校验','local','failed','2026-08-01T04:00:00Z');").unwrap();
+        let day = |name| {
+            super::daily_activity_for_state(&state, "2026-08-01", "2026-08-01", name, false)
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let a = day("甲");
+        assert_eq!(
+            (
+                a.work_minutes,
+                a.total_tokens,
+                a.git_commits,
+                a.test_runs,
+                a.tests_passed
+            ),
+            (120, 17, 1, 1, 1)
+        );
+        let b = day("乙");
+        assert_eq!(
+            (
+                b.work_minutes,
+                b.total_tokens,
+                b.git_commits,
+                b.test_runs,
+                b.tests_passed
+            ),
+            (180, 49, 1, 1, 0)
+        );
+        assert_eq!(day("").work_minutes, 300);
+        db.execute_batch("INSERT INTO work_sessions(id,date,start_time,end_time,duration_minutes,project,work_type,source,note,created_at,updated_at)
+              VALUES('manual','2026-08-01','09:00','09:30',30,'B','开发','manual','','now','now');").unwrap();
+        assert_eq!(day("甲").work_minutes, 90);
+        assert_eq!(day("乙").work_minutes, 210);
+        assert_eq!(day("").work_minutes, 300);
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+        let selected = super::generate_for_project(&state, "daily", date, "甲").unwrap();
+        assert!(
+            selected.content_markdown.contains("甲专用统计页面"),
+            "{}",
+            selected.content_markdown
+        );
+        assert!(!selected.content_markdown.contains("乙专用统计页面"));
+        assert!(selected.content_markdown.contains("Token 使用：17"));
+        let evidence = super::report_sources_for_state(&state, &selected.id).unwrap();
+        assert!(!evidence.is_empty() && evidence.iter().all(|s| s.project == "甲"));
+        let full = super::generate_for_date(&state, "daily", date).unwrap();
+        assert_ne!(full.id, selected.id);
+        assert!(full.content_markdown.contains("Token 使用：66"));
+        assert!(super::generate_for_project(&state, "weekly", date, "不存在的项目").is_err());
+        drop(db);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn finished_jenkins_publishes_are_evidence_without_becoming_human_worktime() {
         let directory = std::env::temp_dir().join(format!(
             "workbench-publish-evidence-{}",
@@ -2144,7 +2365,7 @@ mod tests {
             2
         );
         let activities =
-            super::daily_activity_for_state(&state, "2026-09-01", "2026-09-01").unwrap();
+            super::daily_activity_for_state(&state, "2026-09-01", "2026-09-01", "", true).unwrap();
         assert_eq!(activities[0].publish_count, 2);
         assert_eq!(activities[0].publishes_succeeded, 1);
         assert_eq!(activities[0].work_minutes, 0);
@@ -2163,6 +2384,7 @@ mod tests {
     #[test]
     fn report_states_estimated_hours_and_manual_correction_boundary() {
         let summary = WorkSummary {
+            effective_minutes_by_id: Default::default(),
             start_date: "2026-08-03".into(),
             end_date: "2026-08-03".into(),
             total_minutes: 440,
@@ -2435,10 +2657,11 @@ mod tests {
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub fn generate_report(
+pub async fn generate_report(
     state: tauri::State<'_, DatabaseState>,
     report_type: String,
     reference_date: Option<String>,
+    project: Option<String>,
 ) -> Result<ReportRecord, String> {
     let reference = reference_date
         .map(|value| {
@@ -2446,27 +2669,37 @@ pub fn generate_report(
         })
         .transpose()?
         .unwrap_or_else(|| Local::now().date_naive());
-    let report = generate_for_date(&state, &report_type, reference)?;
-    crate::suggestions::sync_task_suggestions_for_state(&state)?;
-    Ok(report)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = generate_for_project(
+            &state,
+            &report_type,
+            reference,
+            project.as_deref().unwrap_or_default(),
+        )?;
+        crate::suggestions::sync_task_suggestions_for_state(&state)?;
+        Ok(report)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-pub fn refresh_today_daily_for_state(state: &DatabaseState) -> Result<ReportRecord, String> {
-    generate_for_date(state, "daily", Local::now().date_naive())
+pub(crate) fn refresh_review_daily(state: &DatabaseState, day: NaiveDate) -> Result<bool, String> {
+    if report_status(state, "daily", day)?.as_deref() == Some("locked") {
+        return Ok(false);
+    }
+    generate_for_date(state, "daily", day)?;
+    Ok(true)
 }
 
 #[tauri::command]
 pub fn save_report(
     state: tauri::State<'_, DatabaseState>,
-    mut report: ReportRecord,
+    report: ReportRecord,
+    reviewed: Option<String>,
 ) -> Result<ReportRecord, String> {
-    if report.status == "locked" {
-        return Err("报告已锁定，不能直接编辑。".to_string());
-    }
-    report.updated_at = Utc::now().to_rfc3339();
-    let mut connection = state.connect()?;
-    save_report_record(&mut connection, &report)?;
-    Ok(report)
+    let mut db = state.connect()?;
+    editor::save(&mut db, &report, reviewed.as_deref())
 }
 
 #[tauri::command]
@@ -2474,30 +2707,10 @@ pub fn set_report_locked(
     state: tauri::State<'_, DatabaseState>,
     id: String,
     locked: bool,
-) -> Result<(), String> {
-    let status = if locked { "locked" } else { "draft" };
-    state
-        .connect()?
-        .execute(
-            "UPDATE reports SET status=?1,updated_at=?2 WHERE id=?3",
-            params![status, Utc::now().to_rfc3339(), id],
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn report_exists(
-    state: &DatabaseState,
-    report_type: &str,
-    reference: NaiveDate,
-) -> Result<bool, String> {
-    let (start, end) = report_period(report_type, reference)?;
-    let count: i64 = state.connect()?.query_row(
-        "SELECT COUNT(*) FROM reports WHERE report_type=?1 AND period_start=?2 AND period_end=?3",
-        params![report_type,start.format("%Y-%m-%d").to_string(),end.format("%Y-%m-%d").to_string()],
-        |row| row.get(0),
-    ).map_err(|error| error.to_string())?;
-    Ok(count > 0)
+    expected: Option<String>,
+) -> Result<ReportRecord, String> {
+    let mut db = state.connect()?;
+    editor::lock(&mut db, &id, locked, expected.as_deref())
 }
 
 fn report_status(
@@ -2509,7 +2722,7 @@ fn report_status(
     state
         .connect()?
         .query_row(
-            "SELECT status FROM reports WHERE report_type=?1 AND period_start=?2 AND period_end=?3 LIMIT 1",
+            "SELECT status FROM reports WHERE project='' AND report_type=?1 AND period_start=?2 AND period_end=?3 LIMIT 1",
             params![report_type,start.format("%Y-%m-%d").to_string(),end.format("%Y-%m-%d").to_string()],
             |row| row.get(0),
         )
@@ -2536,7 +2749,7 @@ pub fn ensure_scheduled_reports(state: &DatabaseState) -> Result<Vec<ReportRecor
     let today = now.date_naive();
     let mut generated = Vec::new();
     for report_type in scheduled_types(today) {
-        if !report_exists(state, report_type, today)? {
+        if report_status(state, report_type, today)?.as_deref() != Some("locked") {
             generated.push(generate_for_date(state, report_type, today)?);
         }
     }

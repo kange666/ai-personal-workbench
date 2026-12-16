@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import OperationNotice from "../components/OperationNotice.vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import NavIcon from "../components/NavIcon.vue";
 import {
   continueTapdCodexJob, getTapdStatus, isTauriRuntime, listRepositoryAssets,
   listTapdCodexJobs, listTapdItems, readTapdProcessReport, removeTapdProject,
-  reviewTapdCodexJob, runTapdCodexJobTests, saveTapdProject, startTapdCodexJob,
+  retryTapdReviewSteps, reviewTapdCodexJob, runTapdCodexJobTests, saveTapdProject, startTapdCodexJob,
   syncTapdItems, type RepositoryAsset, type TapdCodexJob, type TapdProjectConfig,
   type TapdStatus, type TapdWorkItem,
 } from "../services/backend";
 import { compactDetailTitle } from "../utils/detailTitle";
 import { confirmAction } from "../utils/confirm";
+import { needsVerification, pendingLocalSteps, reviewSummary, reviewState } from "../utils/tapdReview";
 
 const route = useRoute();
 const status = ref<TapdStatus>({ configured:false, source:"未配置", authMode:"token", workspaceId:"", workspaceName:"", owner:"", itemCount:0, warnings:[], autoFixEnabled:false, autoFixRepositoryPath:"", automationPaused:false, projects:[] });
@@ -33,6 +35,13 @@ const reportLoading = ref(false);
 const projectEditorOpen = ref(false);
 const projectDraft = ref({ workspaceId:"", workspaceName:"", owner:"", enabled:true, sortOrder:0 });
 let jobTimer = 0;
+let jobsVersion = 0;
+let loadVersion = 0;
+let received = false;
+let refreshingJobs = false;
+let refreshNeeded = false;
+const ready = ref(false);
+const routeWarning = ref("");
 
 const projects = computed(() => status.value.projects);
 const projectMap = computed(() => new Map(projects.value.map((project) => [project.workspaceId, project])));
@@ -53,7 +62,7 @@ const filtered = computed(() => scopedItems.value.filter((item) => {
   if (statusFilter.value !== "all" && item.statusLabel !== statusFilter.value) return false;
   const term = search.value.trim().toLowerCase();
   const projectName = projectMap.value.get(item.workspaceId)?.workspaceName || "";
-  return !term || `${item.title} ${item.description} ${item.owner} ${projectName}`.toLowerCase().includes(term);
+  return !term || `${item.id} ${item.title} ${item.description} ${item.owner} ${projectName}`.toLowerCase().includes(term);
 }));
 const selectedJob = computed(() => selected.value ? jobs.value.find((job) => job.itemKey === selected.value?.itemKey) : undefined);
 const jobsByItem = computed(() => {
@@ -65,6 +74,10 @@ const selectedTitle = computed(() => compactDetailTitle(selected.value?.title ||
 const running = computed(() => jobs.value.some((job) => ["queued","running"].includes(job.status)));
 const testPassed = computed(() => selectedJob.value?.testSummary.startsWith("项目测试通过") || false);
 const acceptanceBlocked = computed(() => Boolean(selectedJob.value?.testRequired && !testPassed.value));
+const unfinished = computed(() => jobs.value.filter(job =>
+  (selectedWorkspaceId.value === "all" || selectedWorkspaceId.value === job.workspaceId)
+  && (needsVerification(job) || pendingLocalSteps(job).length)
+));
 
 function formatTime(value?: string) {
   if (!value) return "尚未同步";
@@ -78,7 +91,7 @@ function statusTagClass(item: TapdWorkItem) {
   if (["new","reopened"].includes(item.status)) return "pending";
   return "neutral";
 }
-function selectProject(workspaceId: string) { selectedWorkspaceId.value = workspaceId; statusFilter.value = "待处理"; }
+function selectProject(workspaceId: string) { routeWarning.value = ""; selectedWorkspaceId.value = workspaceId; statusFilter.value = "待处理"; }
 function editProject(project?: TapdProjectConfig) {
   const nextSortOrder = projects.value.reduce((maximum, item) => Math.max(maximum, item.sortOrder), 0) + 1;
   projectDraft.value = project ? { workspaceId:project.workspaceId, workspaceName:project.workspaceName, owner:project.owner, enabled:project.enabled, sortOrder:project.sortOrder } : { workspaceId:"", workspaceName:"", owner:"", enabled:true, sortOrder:nextSortOrder };
@@ -99,22 +112,83 @@ async function deleteProject(project: TapdProjectConfig) {
   catch(cause) { error.value=String(cause); } finally { loading.value=false; }
 }
 function openItem(item: TapdWorkItem) {
-  selected.value=item; codexNote.value=""; processReport.value=""; reportOpen.value=false;
+  selected.value=item; reviewNote.value=""; codexNote.value=""; processReport.value=""; reportOpen.value=false;
   const project=projectMap.value.get(item.workspaceId);
-  repositoryPath.value=project?.repositoryPath || repositories.value.find((repo) => repo.name.toLowerCase()==="client")?.path || repositories.value[0]?.path || "";
+  repositoryPath.value = repositories.value.find(repo => repo.path === project?.repositoryPath)?.path || "";
 }
-async function loadJobs() { if (isTauriRuntime()) jobs.value=await listTapdCodexJobs(); }
-function refreshAfterBackgroundSync() { void load(); }
-async function load() {
-  if (!isTauriRuntime()) return;
-  loading.value=true; error.value="";
+
+function applyRequestedItem() {
+  const requested = String(route.query.item || "");
+  const [workspace, ...suffix] = requested.split(":");
+  const project = String(route.query.project || (suffix.length ? workspace : ""));
+  routeWarning.value = "";
+  if (project && !projectMap.value.has(project)) {
+    routeWarning.value = "该 TAPD 项目尚未配置，请先检查项目绑定。";
+    selectedWorkspaceId.value = project;
+    return;
+  }
+  if (project) selectProject(project);
+  if (!requested) return;
+  const candidates = items.value.filter(item => (!project || item.workspaceId === project)
+    && (suffix.length ? item.itemKey === requested : item.id === requested));
+  if (candidates.length !== 1) {
+    routeWarning.value = candidates.length > 1 ? "多个项目存在同一编号，请先选择项目。" : "当前同步清单未找到该缺陷，请检查负责人或重新同步。";
+    return;
+  }
+  const item = candidates[0];
+  selectedWorkspaceId.value = item.workspaceId;
+  statusFilter.value = "all";
+  openItem(item);
+}
+
+watch(() => [route.query.project, route.query.item], () => {
+  if (!ready.value) return;
+  selected.value = null;
+  selectedWorkspaceId.value = "all";
+  applyRequestedItem();
+});
+function replaceJob(updated: TapdCodexJob) {
+  jobsVersion++;
+  jobs.value = jobs.value.map(job => job.id === updated.id ? updated : job);
+}
+async function loadJobs() {
+  if (!isTauriRuntime() || refreshingJobs) return;
+  const version = ++jobsVersion;
+  refreshingJobs = true;
   try {
-    [status.value,items.value,repositories.value,jobs.value]=await Promise.all([getTapdStatus(),listTapdItems(),listRepositoryAssets(),listTapdCodexJobs()]);
-    const requestedProject=String(route.query.project || "");
-    if (requestedProject && status.value.projects.some((project) => project.workspaceId===requestedProject)) selectedWorkspaceId.value=requestedProject;
-    const requested=String(route.query.item || "");
-    if (requested) { const item=items.value.find((entry) => entry.id===requested && (!requestedProject || entry.workspaceId===requestedProject)); if (item) { selectedWorkspaceId.value=item.workspaceId; openItem(item); } }
-  } catch(cause) { error.value=String(cause); } finally { loading.value=false; }
+    const rows = await listTapdCodexJobs();
+    if (version === jobsVersion) jobs.value = rows;
+  } catch (cause) { error.value ||= String(cause); }
+  finally { refreshingJobs = false; }
+}
+function refreshAfterBackgroundSync() {
+  if (loading.value) refreshNeeded = true;
+  else void load(true);
+}
+watch(loading, busy => {
+  if (!busy && refreshNeeded) {
+    refreshNeeded = false;
+    void load(true);
+  }
+});
+async function load(background = false) {
+  if (!isTauriRuntime()) return;
+  const current = ++loadVersion;
+  const version = ++jobsVersion;
+  if (!background) { loading.value = true; error.value = ""; }
+  try {
+    const [info, rows, repos, latest] = await Promise.all([getTapdStatus(),listTapdItems(),listRepositoryAssets(),listTapdCodexJobs()]);
+    if (current !== loadVersion) return;
+    status.value = info;
+    items.value = rows;
+    repositories.value = repos;
+    if (version === jobsVersion) jobs.value = latest;
+    ready.value = true;
+    if (!received || routeWarning.value) applyRequestedItem();
+    else if (selected.value) selected.value = rows.find(item => item.itemKey === selected.value?.itemKey) || null;
+    received = true;
+  } catch (cause) { error.value = String(cause); }
+  finally { if (!background) loading.value = false; }
 }
 async function sync() {
   loading.value=true; error.value=""; message.value="";
@@ -126,49 +200,80 @@ async function sync() {
   } catch(cause) { error.value=String(cause); } finally { loading.value=false; }
 }
 async function sendToCodex() {
-  if (!selected.value || !repositoryPath.value) return;
+  if (!selected.value || !repositoryPath.value || needsVerification(selectedJob.value)) return;
   loading.value=true; error.value=""; message.value="";
-  try { const job=await startTapdCodexJob(selected.value.itemKey,repositoryPath.value,codexNote.value); jobs.value.unshift(job); codexNote.value=""; message.value="已发送给 Codex，完成后会在工作台产生未读提醒。"; window.dispatchEvent(new CustomEvent("workbench-active-operations-changed")); }
+  try { const job=await startTapdCodexJob(selected.value.itemKey,repositoryPath.value,codexNote.value); jobsVersion++; jobs.value.unshift(job); codexNote.value=""; message.value="已发送给 Codex，完成后会在工作台产生未读提醒。"; window.dispatchEvent(new CustomEvent("workbench-active-operations-changed")); }
   catch(cause) { error.value=String(cause); } finally { loading.value=false; }
 }
 async function runProjectTests() {
   if (!selectedJob.value) return;
   loading.value=true; error.value="";
-  try { const updated=await runTapdCodexJobTests(selectedJob.value.id); jobs.value=jobs.value.map((item) => item.id===updated.id ? updated : item); message.value=updated.testSummary.startsWith("项目测试通过") ? "项目测试通过，可以继续确认结果。" : "项目测试未通过，请查看输出。"; }
+  try { const updated=await runTapdCodexJobTests(selectedJob.value.id); replaceJob(updated); message.value=updated.testSummary.startsWith("项目测试通过") ? "项目测试通过，可以继续确认结果。" : "项目测试未通过，请查看输出。"; }
   catch(cause) { error.value=String(cause); } finally { loading.value=false; }
 }
 async function showProcessReport() {
-  if (!selectedJob.value) return;
+  const job = selectedJob.value;
+  if (!job) return;
   reportOpen.value=true; reportLoading.value=true; error.value="";
-  try { processReport.value=await readTapdProcessReport(selectedJob.value.id); }
-  catch(cause) { processReport.value=""; error.value=String(cause); } finally { reportLoading.value=false; }
+  try {
+    const result = await readTapdProcessReport(job.id);
+    if (selectedJob.value?.id === job.id) processReport.value = result;
+  }
+  catch(cause) { if (selectedJob.value?.id === job.id) { processReport.value=""; error.value=String(cause); } }
+  finally { reportLoading.value=false; }
 }
 async function copyProcessReport() { if (processReport.value) { await navigator.clipboard.writeText(processReport.value); message.value="处理报告已复制。"; } }
-async function reviewResult(decision: "accepted" | "changes_requested") {
-  if (!selectedJob.value) return;
-  if (decision==="changes_requested" && !reviewNote.value.trim()) { error.value="请先填写需要继续修改的说明。"; return; }
-  let allowUntested=false;
-  if (decision==="accepted") {
-    if (acceptanceBlocked.value) { error.value=selectedJob.value.testSummary.startsWith("项目测试失败") ? "项目测试未通过，请先继续修改。" : "请先运行并通过项目测试。"; return; }
-    if (!selectedJob.value.testRequired) {
-      allowUntested=await confirmAction({ title:"确认未测试风险", message:"该项目没有配置自动测试命令。是否明确接受“未运行自动测试”的风险并继续？", confirmText:"接受并继续", tone:"warning" });
+async function retryLocal(job: TapdCodexJob) {
+  if (loading.value || !pendingLocalSteps(job).length) return;
+  loading.value = true; error.value = ""; message.value = "";
+  try {
+    const updated = await retryTapdReviewSteps(job.id);
+    replaceJob(updated);
+    message.value = reviewSummary(updated) + "，本次仅处理本地步骤。";
+  } catch (cause) { error.value = String(cause); await loadJobs(); }
+  finally { loading.value = false; }
+}
+async function reviewResult(decision: "accepted" | "changes_requested", job = selectedJob.value) {
+  if (!job || loading.value || job.reviewStatus === "accepted") return;
+  const verifying = needsVerification(job);
+  const note = !verifying && job.id === selectedJob.value?.id ? reviewNote.value : job.reviewNote;
+  const completion = projectMap.value.get(job.workspaceId)?.completionStatus || "已解决";
+  if (decision === "changes_requested" && (verifying || !note.trim())) {
+    error.value = verifying ? "请先核对 TAPD 结果。" : "请先填写需要继续修改的说明。";
+    return;
+  }
+  let allowUntested = false;
+  if (decision === "accepted" && !verifying) {
+    if (job.testRequired && !job.testSummary.startsWith("项目测试通过")) { error.value = "请先运行并通过项目测试。"; return; }
+    if (!job.testRequired) {
+      allowUntested = await confirmAction({ title:"确认未测试风险", message:"该项目没有配置自动测试命令。是否明确接受未运行自动测试的风险并继续？", confirmText:"接受并继续", tone:"warning" });
       if (!allowUntested) return;
     }
-    const completionStatus=projectMap.value.get(selected.value?.workspaceId || "")?.completionStatus || "已解决";
-    if (!await confirmAction({ title:"完成并归档缺陷", message:`确认后会把该 TAPD 缺陷更新为“${completionStatus}”并完成本地归档，是否继续？`, confirmText:"完成并归档", tone:"warning" })) return;
+    if (!await confirmAction({ title:"完成并归档缺陷", message:`确认后会把项目 ${job.workspaceId} 的缺陷 #${job.itemId} 更新为“${completion}”并完成本地归档，是否继续？`, confirmText:"完成并归档", tone:"warning" })) return;
   }
-  loading.value=true; error.value="";
+  if (!verifying && selectedJob.value?.id !== job.id) { error.value = "任务已变化，请重新确认。"; return; }
+  loading.value = true; error.value = ""; message.value = "";
   try {
-    const updated=decision==="changes_requested" ? await continueTapdCodexJob(selectedJob.value.id,reviewNote.value) : await reviewTapdCodexJob(selectedJob.value.id,decision,reviewNote.value,allowUntested);
-    jobs.value=jobs.value.map((item) => item.id===updated.id ? updated : item);
-    if (decision==="accepted") { const completionStatus=projectMap.value.get(updated.workspaceId)?.completionStatus || "已解决"; items.value=items.value.map((item) => item.itemKey===updated.itemKey ? {...item,status:completionStatus,statusLabel:completionStatus} : item); selected.value=null; message.value=`TAPD 已更新为“${completionStatus}”，结果已归档。`; }
-    else message.value="补充说明已再次发送给原 Codex 任务。";
-    reviewNote.value="";
-  } catch(cause) { error.value=String(cause); } finally { loading.value=false; }
+    const updated = decision === "changes_requested"
+      ? await continueTapdCodexJob(job.id, note)
+      : await reviewTapdCodexJob(job.id, decision, note, allowUntested, verifying, completion);
+    replaceJob(updated);
+    if (decision === "accepted") {
+      const actual = updated.reviewSteps?.find(step => step.key === "tapd")?.detail || completion;
+      items.value = items.value.map(item => item.itemKey === updated.itemKey ? { ...item, status: actual, statusLabel: actual } : item);
+      message.value = `TAPD 已确认“${actual}”，${reviewSummary(updated)}。`;
+      if (selectedJob.value?.id === job.id) {
+        selected.value = pendingLocalSteps(updated).length ? items.value.find(item => item.itemKey === job.itemKey) || null : null;
+      }
+      window.dispatchEvent(new CustomEvent("tapd-items-synced"));
+    } else message.value = "补充说明已再次发送给原 Codex 任务。";
+    if (selectedJob.value?.id === job.id) reviewNote.value = "";
+  } catch (cause) { error.value = String(cause); await loadJobs(); }
+  finally { loading.value = false; }
 }
 onMounted(async () => {
-  await load(); if (status.value.configured && !items.value.length) await sync();
-  jobTimer=window.setInterval(() => { if (running.value) void loadJobs(); },3000);
+  await load(); if (ready.value && !unfinished.value.length && status.value.configured && !items.value.length) await sync();
+  jobTimer=window.setInterval(() => { if (running.value && !loading.value) void loadJobs(); },3000);
   window.addEventListener("tapd-background-synced",refreshAfterBackgroundSync);
 });
 onBeforeUnmount(() => { window.clearInterval(jobTimer); window.removeEventListener("tapd-background-synced",refreshAfterBackgroundSync); });
@@ -177,11 +282,23 @@ onBeforeUnmount(() => { window.clearInterval(jobTimer); window.removeEventListen
 <template>
   <div class="view tapd-view">
     <header class="page-header"><div><h1>TAPD 工作</h1><p>{{ projects.length }} 个项目 · 仅同步配置负责人的缺陷</p></div><div class="tapd-header-actions"><a v-if="selectedProject" class="button secondary link-button" :href="`https://www.tapd.cn/${selectedProject.workspaceId}`" target="_blank" rel="noreferrer">打开 TAPD</a><button class="button secondary" @click="editProject()">＋ 配置项目</button><button class="button primary" :disabled="loading || !status.configured || !projects.some(project => project.enabled)" @click="sync">{{ loading ? "同步中…" : "↻ 同步缺陷" }}</button></div></header>
-    <div v-if="message || error" class="scan-message" :class="{error:Boolean(error)}">{{ error || message }}</div>
+    <OperationNotice v-model:error="error" v-model:message="message" :retry="load" :busy="loading" />
+    <div v-if="routeWarning" class="scan-message error">{{ routeWarning }}</div>
+    <div v-if="!ready && loading" class="panel-empty">正在读取 TAPD 项目…</div>
+    <button v-else-if="!ready && error" class="button secondary" @click="load()">重新读取</button>
+    <template v-if="ready">
     <section v-if="!status.configured" class="panel tapd-config-notice"><div><b>配置 TAPD 凭据后开始同步</b></div><RouterLink class="button primary link-button" to="/settings">前往设置</RouterLink></section>
     <section class="panel tapd-project-strip"><button :class="{active:selectedWorkspaceId==='all'}" @click="selectProject('all')"><b>全部项目</b><span>{{ items.length }} 个缺陷</span></button><div v-for="project in projects" :key="project.workspaceId" class="tapd-project-tab" :class="{active:selectedWorkspaceId===project.workspaceId,disabled:!project.enabled}"><button class="tapd-project-select" @click="selectProject(project.workspaceId)"><b>{{ project.workspaceName }}</b><span>{{ project.itemCount }} 个缺陷 · {{ project.owner }}</span><i v-if="project.autoEnabled">自动处理</i></button><button class="tapd-project-edit" type="button" title="编辑项目配置" aria-label="编辑项目配置" @click="editProject(project)"><NavIcon name="settings" /></button></div><button class="tapd-project-add" @click="editProject()">＋ 新增项目</button></section>
     <section class="tapd-summary"><article class="panel"><small>已配置项目</small><b>{{ projects.length }}</b><span>{{ projects.filter(project => project.enabled).length }} 个已启用</span></article><article class="panel"><small>当前缺陷</small><b>{{ counts.all }}</b><span>{{ selectedProject?.workspaceName || "全部项目" }}</span></article><article class="panel"><small>待处理 / 处理中 / 已关闭</small><b>{{ counts.pending }} / {{ counts.processing }} / {{ counts.closed }}</b><span>任务和需求不会同步</span></article><article class="panel"><small>最近同步</small><b>{{ formatTime(selectedProject?.lastSyncedAt || status.lastSyncedAt) }}</b><span>{{ status.configured ? status.source : "未配置连接" }}</span></article></section>
-    <section class="panel tapd-work-list"><header><div><b>缺陷列表</b><small>共 {{ filtered.length }} 条</small></div><div class="tapd-filters"><select v-model="statusFilter"><option value="all">全部状态</option><option v-for="value in statusOptions" :key="value" :value="value">{{ value }}</option></select><label>⌕<input v-model="search" placeholder="搜索项目、标题、描述或处理人"></label></div></header><div class="tapd-table-head"><span>项目</span><span>缺陷标题</span><span>状态</span><span>优先级</span><span>处理人</span><span>预计结束</span><span>更新时间</span></div><button v-for="item in filtered" :key="item.itemKey" class="tapd-row" @click="openItem(item)"><span><i class="bug">{{ projectMap.get(item.workspaceId)?.workspaceName || item.workspaceId }}</i></span><span><b>{{ item.title }}</b><small>#{{ item.id }}{{ item.description ? ` · ${item.description}` : "" }}<i v-if="jobsByItem.get(item.itemKey)?.processReportPath" class="tapd-report-mark">处理报告</i></small></span><span><em :class="statusTagClass(item)">{{ item.statusLabel }}</em></span><span>{{ item.priority || "-" }}</span><span>{{ item.owner || "-" }}</span><span>{{ item.dueDate || "-" }}</span><span>{{ item.modifiedAt || item.createdAt || "-" }}</span></button><p v-if="!filtered.length && !loading" class="panel-empty">{{ status.configured ? "当前项目和状态下没有缺陷。" : "配置凭据与项目后即可同步缺陷。" }}</p></section>
+    <section v-if="unfinished.length" class="panel tapd-pending">
+      <div v-for="job in unfinished" :key="job.id">
+        <span><b>{{ projectMap.get(job.workspaceId)?.workspaceName || job.workspaceId }} · #{{ job.itemId }}</b> {{ reviewSummary(job) }}</span>
+        <button v-if="needsVerification(job)" class="button secondary small" :disabled="loading" @click="reviewResult('accepted',job)">核对远端并补归档</button>
+        <button v-else class="button secondary small" :disabled="loading" @click="retryLocal(job)">重试本地整理</button>
+      </div>
+    </section>
+    <section class="panel tapd-work-list"><header><div><b>缺陷列表</b><small>共 {{ filtered.length }} 条</small></div><div class="tapd-filters"><select v-model="statusFilter"><option value="all">全部状态</option><option v-for="value in statusOptions" :key="value" :value="value">{{ value }}</option></select><label>⌕<input v-model="search" placeholder="搜索编号、项目、标题或处理人"></label></div></header><div class="tapd-table-head"><span>项目</span><span>缺陷标题</span><span>状态</span><span>优先级</span><span>处理人</span><span>预计结束</span><span>更新时间</span></div><button v-for="item in filtered" :key="item.itemKey" class="tapd-row" @click="openItem(item)"><span><i class="bug">{{ projectMap.get(item.workspaceId)?.workspaceName || item.workspaceId }}</i></span><span><b>{{ item.title }}</b><small>#{{ item.id }}{{ item.description ? ` · ${item.description}` : "" }}<i v-if="jobsByItem.get(item.itemKey)?.processReportPath" class="tapd-report-mark">处理报告</i></small></span><span><em :class="statusTagClass(item)">{{ item.statusLabel }}</em></span><span>{{ item.priority || "-" }}</span><span>{{ item.owner || "-" }}</span><span>{{ item.dueDate || "-" }}</span><span>{{ item.modifiedAt || item.createdAt || "-" }}</span></button><p v-if="!filtered.length && !loading && !error && !routeWarning" class="panel-empty">{{ status.configured ? "当前项目和状态下没有缺陷。" : "配置凭据与项目后即可同步缺陷。" }}</p></section>
+    </template>
 
     <div v-if="projectEditorOpen" class="activity-backdrop" @click.self="projectEditorOpen=false"><aside class="activity-drawer panel tapd-project-editor"><header><div><small>多项目配置</small><h2>{{ projectMap.has(projectDraft.workspaceId) ? "编辑 TAPD 项目" : "新增 TAPD 项目" }}</h2><RouterLink class="text-button" to="/tapd-automation" @click="projectEditorOpen=false">自动处理规则 →</RouterLink></div><button class="icon-button" @click="projectEditorOpen=false">×</button></header><section class="tapd-form"><label>项目 ID<input v-model="projectDraft.workspaceId" :disabled="projectMap.has(projectDraft.workspaceId)" inputmode="numeric" placeholder="例如 37583308"></label><label>项目名称<input v-model="projectDraft.workspaceName" placeholder="用于工作台展示"></label><label>缺陷负责人<input v-model="projectDraft.owner" placeholder="只同步此人负责的缺陷"></label><label>排序<input v-model.number="projectDraft.sortOrder" type="number" min="0" max="9999" step="1" inputmode="numeric"><small>数字越小越靠前，相同数字按项目名称排序。</small></label><label class="tapd-switch"><input v-model="projectDraft.enabled" type="checkbox"><span>启用同步</span></label><div class="settings-actions"><button v-if="projectMap.has(projectDraft.workspaceId)" class="button secondary danger-button" :disabled="loading" @click="deleteProject(projectMap.get(projectDraft.workspaceId)!)">移除项目</button><button class="button primary" :disabled="loading || !projectDraft.workspaceId.trim() || !projectDraft.workspaceName.trim() || !projectDraft.owner.trim() || !Number.isInteger(projectDraft.sortOrder) || projectDraft.sortOrder < 0 || projectDraft.sortOrder > 9999" @click="persistProject">保存项目</button></div></section><section class="tapd-rule-note"><b>同步范围</b><p>仅同步缺陷，不读取任务或需求</p></section></aside></div>
 
@@ -195,6 +312,7 @@ onBeforeUnmount(() => { window.clearInterval(jobTimer); window.removeEventListen
           </div>
           <button class="icon-button" @click="selected=null">×</button>
         </header>
+        <p v-if="error" class="scan-message error">{{ error }}</p>
         <div class="tapd-detail-meta">
           <span><small>优先级</small><b>{{ selected.priority || "未设置" }}</b></span>
           <span><small>预计开始</small><b>{{ selected.beginDate || "未设置" }}</b></span>
@@ -218,7 +336,7 @@ onBeforeUnmount(() => { window.clearInterval(jobTimer); window.removeEventListen
             <textarea v-model="codexNote" rows="4" maxlength="4000" placeholder="补充业务背景、修改要求、参考页面或验收标准…"></textarea>
             <small>{{ codexNote.length }} / 4000</small>
           </label>
-          <button class="button primary" :disabled="loading || !repositoryPath || ['queued','running'].includes(selectedJob?.status || '')" @click="sendToCodex">{{ ["queued","running"].includes(selectedJob?.status || "") ? "Codex 执行中…" : "发送给 Codex" }}</button>
+          <button class="button primary" :disabled="loading || needsVerification(selectedJob) || !repositoryPath || ['queued','running'].includes(selectedJob?.status || '')" @click="sendToCodex">{{ ["queued","running"].includes(selectedJob?.status || "") ? "Codex 执行中…" : "发送给 Codex" }}</button>
           <small v-if="repositoryPath">目标：{{ shortPath(repositoryPath) }}</small>
         </section>
         <section v-if="selectedJob" class="tapd-job-result">
@@ -243,10 +361,22 @@ onBeforeUnmount(() => { window.clearInterval(jobTimer); window.removeEventListen
             <div>
               <b>项目测试</b>
               <pre v-if="selectedJob.testSummary">{{ selectedJob.testSummary }}</pre>
-              <button v-else-if="selectedJob.testRequired" class="button secondary" :disabled="loading" @click="runProjectTests">运行项目测试命令</button>
-              <small v-else>该项目未配置自动测试命令，确认时需要再次明确风险。</small>
+              <button v-else-if="selectedJob.testRequired && selectedJob.reviewStatus !== 'accepted' && !needsVerification(selectedJob)" class="button secondary" :disabled="loading" @click="runProjectTests">运行项目测试命令</button>
+              <small v-else-if="!selectedJob.testRequired">该项目未配置自动测试命令，确认时需要再次明确风险。</small>
             </div>
-            <div>
+            <div v-if="selectedJob.reviewSteps?.length || selectedJob.reviewStatus === 'accepted'">
+              <b>{{ reviewSummary(selectedJob) || "验收进度" }}</b>
+              <small v-if="selectedJob.reviewNote">验收备注 · {{ selectedJob.reviewNote }}</small>
+              <small v-for="step in selectedJob.reviewSteps" :key="step.key" :class="{'tapd-acceptance-warning': ['failed','unknown'].includes(step.state)}">
+                {{ step.label }} · {{ reviewState[step.state] }} {{ step.detail }}
+              </small>
+              <button v-if="pendingLocalSteps(selectedJob).length" class="button secondary" :disabled="loading" @click="retryLocal(selectedJob)">重试本地整理</button>
+              <template v-if="needsVerification(selectedJob)">
+                <small>仅读取上次回写结果，状态匹配后完成归档，不再次写入 TAPD。</small>
+                <button class="button secondary" :disabled="loading" @click="reviewResult('accepted')">核对远端并补归档</button>
+              </template>
+            </div>
+            <div v-if="selectedJob.reviewStatus !== 'accepted' && !needsVerification(selectedJob)">
               <b>人工确认</b>
               <small>继续修改会返回原任务；确认完成后回写 TAPD</small>
               <small v-if="acceptanceBlocked" class="tapd-acceptance-warning">项目测试尚未通过，暂时不能确认完成。</small>
@@ -264,6 +394,10 @@ onBeforeUnmount(() => { window.clearInterval(jobTimer); window.removeEventListen
 </template>
 
 <style scoped>
+.tapd-pending { margin: 12px 0; padding: 12px 16px; display: grid; gap: 8px; }
+.tapd-pending > div { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.tapd-pending span { font-size:12px; overflow-wrap:anywhere; color:var(--muted); }
+.tapd-pending b { color:var(--text); margin-right:8px; }
 .tapd-view{padding-bottom:24px}.tapd-header-actions,.tapd-filters,.settings-actions{display:flex;align-items:center;gap:8px}.tapd-header-actions{flex-wrap:wrap;justify-content:flex-end}
 .tapd-project-strip{display:flex;align-items:stretch;gap:8px;padding:10px;overflow-x:auto;margin-bottom:12px}
 .tapd-project-strip>button,.tapd-project-tab{min-width:180px;min-height:62px;text-align:left;border:1px solid var(--line);background:var(--surface-2);color:var(--text);border-radius:9px;padding:10px 12px;display:grid;gap:5px;white-space:nowrap}

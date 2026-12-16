@@ -86,6 +86,7 @@ struct ConversationMessage {
 #[derive(Clone, Default)]
 struct TokenEvent {
     event_time: Option<String>,
+    model: Option<String>,
     input: i64,
     cached: i64,
     output: i64,
@@ -348,9 +349,7 @@ fn parse_session(path: &Path) -> Result<SessionData, String> {
                 .map(ToOwned::to_owned);
             session.model = string_at(&value, &["payload", "model"]);
         } else if outer_type == "turn_context" {
-            session.model = session
-                .model
-                .or_else(|| string_at(&value, &["payload", "model"]));
+            session.model = string_at(&value, &["payload", "model"]).or(session.model);
             session.updated_at = value
                 .get("timestamp")
                 .and_then(Value::as_str)
@@ -362,11 +361,16 @@ fn parse_session(path: &Path) -> Result<SessionData, String> {
             let usage = value
                 .pointer("/payload/info/total_token_usage")
                 .unwrap_or(&Value::Null);
+            // 额度更新也会生成 token_count，缺少实际用量时不能把累计值清零。
+            if integer(usage, "total_tokens") <= 0 {
+                continue;
+            }
             let last_usage = value
                 .pointer("/payload/info/last_token_usage")
                 .unwrap_or(&Value::Null);
             let info = value.pointer("/payload/info").unwrap_or(&Value::Null);
             session.events.push(TokenEvent {
+                model: session.model.clone(),
                 event_time: value
                     .get("timestamp")
                     .and_then(Value::as_str)
@@ -452,7 +456,12 @@ pub fn scan_codex_sessions_for_state(state: &DatabaseState) -> Result<CodexScanS
     let _scan_guard = CODEX_SCAN_LOCK
         .lock()
         .map_err(|_| "Codex 扫描锁异常，请重启工作台后重试。".to_string())?;
-    scan_roots_for_state(state, roots())
+    crate::diagnostics::run_checked(
+        "codex-scan",
+        "Codex 记录扫描",
+        || scan_roots_for_state(state, roots()),
+        |summary| summary.errors > 0,
+    )
 }
 
 fn scan_roots_for_state(
@@ -574,6 +583,89 @@ fn scan_roots_for_state(
     Ok(summary)
 }
 
+// 迁移与日常入库复用同一个累计差量算法，原始事件始终保留供重新核对。
+pub(crate) fn upgrade_token_usage(db: &rusqlite::Connection) -> Result<(), String> {
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_meta WHERE key='token_deltas_v3')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    rebuild_token_usage(db).map(|_| ())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecalculation {
+    events: usize,
+    corrected_conversations: usize,
+}
+
+fn rebuild_token_usage(db: &rusqlite::Connection) -> Result<UsageRecalculation, String> {
+    // 写入和校正汇总必须一起完成。历史上仅有会话汇总、没有有效事件的记录原样保留。
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM token_deltas", [])
+        .map_err(|e| e.to_string())?;
+    let events = tx
+        .execute(
+            "INSERT INTO token_deltas SELECT * FROM valid_token_deltas",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    let corrected_conversations=tx.execute(
+        "WITH totals AS (
+            SELECT conversation_id,SUM(input_delta) i,SUM(cached_delta) c,SUM(output_delta) o,SUM(reasoning_delta) r,SUM(total_delta) t
+            FROM token_deltas GROUP BY conversation_id
+        )
+        UPDATE conversations SET input_tokens=i,cached_input_tokens=c,output_tokens=o,reasoning_output_tokens=r,total_tokens=t
+        FROM totals WHERE id=totals.conversation_id
+            AND (input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens)<>(i,c,o,r,t)",[]
+    ).map_err(|e|e.to_string())?;
+    tx.execute(
+        "INSERT OR IGNORE INTO app_meta(key,value) VALUES('token_deltas_v3','1')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(UsageRecalculation {
+        events,
+        corrected_conversations,
+    })
+}
+
+#[tauri::command]
+pub async fn recalculate_token_usage(
+    state: tauri::State<'_, DatabaseState>,
+) -> Result<UsageRecalculation, String> {
+    let database = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _scan_guard = CODEX_SCAN_LOCK
+            .try_lock()
+            .map_err(|_| "正在更新 Codex 记录，请稍后再重算。".to_string())?;
+        let db = database.connect()?;
+        rebuild_token_usage(&db)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn refresh_usage(db: &rusqlite::Connection, id: &str) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO token_deltas SELECT * FROM valid_token_deltas WHERE conversation_id=?1",
+        [id],
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute("UPDATE conversations SET (input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens)=
+        (SELECT SUM(input_delta),SUM(cached_delta),SUM(output_delta),SUM(reasoning_delta),SUM(total_delta)
+         FROM token_deltas WHERE conversation_id=?1)
+         WHERE id=?1 AND EXISTS(SELECT 1 FROM token_deltas WHERE conversation_id=?1)",[id]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
 fn persist_session(
     state: &DatabaseState,
     path: &Path,
@@ -587,12 +679,23 @@ fn persist_session(
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
+    if session.events.is_empty()
+        && transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM token_deltas WHERE conversation_id=?1)",
+                [&session.id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?
+    {
+        return Err("本次未读取到有效用量，已保留此前会话数据。".into());
+    }
     let final_usage = session.events.last().cloned().unwrap_or_default();
     let imported_at = Utc::now().to_rfc3339();
     transaction.execute(
                 "INSERT INTO conversations(id,source_file,title,cwd,started_at,updated_at,model,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,context_used_tokens,context_window,source_size,source_modified_ns,archived,imported_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
-                 ON CONFLICT(id) DO UPDATE SET source_file=excluded.source_file,title=COALESCE(excluded.title,conversations.title),cwd=excluded.cwd,updated_at=excluded.updated_at,model=excluded.model,input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,reasoning_output_tokens=excluded.reasoning_output_tokens,total_tokens=excluded.total_tokens,context_used_tokens=excluded.context_used_tokens,context_window=excluded.context_window,source_size=excluded.source_size,source_modified_ns=excluded.source_modified_ns,archived=excluded.archived,imported_at=excluded.imported_at",
+                 ON CONFLICT(id) DO UPDATE SET source_file=excluded.source_file,title=COALESCE(excluded.title,conversations.title),cwd=excluded.cwd,updated_at=excluded.updated_at,model=COALESCE(excluded.model,conversations.model),input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,reasoning_output_tokens=excluded.reasoning_output_tokens,total_tokens=excluded.total_tokens,context_used_tokens=excluded.context_used_tokens,context_window=excluded.context_window,source_size=excluded.source_size,source_modified_ns=excluded.source_modified_ns,archived=excluded.archived,imported_at=excluded.imported_at",
                 params![session.id,path.display().to_string(),session.title,session.cwd,session.started_at,session.updated_at,session.model,final_usage.input,final_usage.cached,final_usage.output,final_usage.reasoning,final_usage.total,final_usage.context_used,final_usage.context_window,source_size,source_modified_ns,archived as i64,imported_at],
             ).map_err(|error| error.to_string())?;
     transaction
@@ -608,13 +711,27 @@ fn persist_session(
                     params![session.id,message.source_index,message.event_time,message.role,message.content],
                 ).map_err(|error| error.to_string())?;
     }
+    // 同一文件被重写或移动到归档后，整段事件在当前事务内替换。
+    transaction
+        .execute(
+            "DELETE FROM token_deltas WHERE conversation_id=?1",
+            [&session.id],
+        )
+        .map_err(|e| e.to_string())?;
+    transaction
+        .execute(
+            "DELETE FROM token_events WHERE conversation_id=?1",
+            [&session.id],
+        )
+        .map_err(|e| e.to_string())?;
     let mut events = 0;
     for event in session.events {
         events += transaction.execute(
-                    "INSERT OR IGNORE INTO token_events(conversation_id,event_time,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![session.id,event.event_time,event.input,event.cached,event.output,event.reasoning,event.total],
+                    "INSERT OR IGNORE INTO token_events(conversation_id,event_time,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,model) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![session.id,event.event_time,event.input,event.cached,event.output,event.reasoning,event.total,event.model],
                 ).map_err(|error| error.to_string())?;
     }
+    refresh_usage(&transaction, &session.id)?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok((messages, events))
 }
@@ -814,6 +931,120 @@ mod quota_tests {
         assert!((0.0..=100.0).contains(&window.remaining_percent));
         assert!(window.window_minutes > 0);
         assert!(window.resets_at > 0);
+    }
+
+    #[test]
+    fn handles_quota_only_events_replays_resets_and_rewritten_sessions() {
+        let dir = std::env::temp_dir().join(format!("astrion-token-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = DatabaseState::new(dir.join("db.sqlite")).unwrap();
+        let source = dir.join("test.jsonl");
+        let usage = |minute: u8, total: i64| {
+            serde_json::json!({"type":"event_msg","timestamp":format!("2026-06-01T00:{minute:02}:00Z"),
+            "payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":total,"input_tokens":total-1,"output_tokens":1},"last_token_usage":{"total_tokens":3}}}})
+        };
+        let empty = serde_json::json!({"type":"event_msg","timestamp":"2026-06-01T00:02:00Z","payload":{"type":"token_count","info":null}});
+        let header =
+            serde_json::json!({"type":"session_meta","payload":{"id":"example","model":"a"}});
+        let model = serde_json::json!({"type":"turn_context","payload":{"model":"b"}});
+        let write = |values: Vec<Value>| {
+            std::fs::write(
+                &source,
+                values
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap()
+        };
+        write(vec![
+            header.clone(),
+            usage(1, 10),
+            empty.clone(),
+            usage(3, 20),
+            usage(3, 20),
+            model,
+            usage(4, 4),
+            usage(5, 9),
+            empty.clone(),
+        ]);
+        let scan = || scan_roots_for_state(&state, vec![(dir.clone(), false)]).unwrap();
+        assert_eq!(scan().token_events_imported, 4);
+        let db = state.connect().unwrap();
+        let totals = || {
+            db.query_row("SELECT total_tokens,(SELECT SUM(total_delta) FROM token_deltas),context_used_tokens,
+            (SELECT COUNT(*) FROM token_deltas WHERE is_reset=1) FROM conversations",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).unwrap()
+        };
+        assert_eq!(totals(), (29, 29, 3, 1));
+        assert_eq!(db.query_row("SELECT SUM(total_delta) FROM token_deltas JOIN token_events ON id=event_id WHERE model='b'",[],|r|r.get::<_,i64>(0)).unwrap(),9);
+        assert_eq!(scan().files_unchanged, 1);
+        write(vec![header.clone(), empty.clone()]);
+        assert_eq!(scan().errors, 1);
+        assert_eq!(totals(), (29, 29, 3, 1));
+        write(vec![header, usage(1, 8), empty]);
+        assert_eq!(scan().token_events_imported, 1);
+        assert_eq!(totals(), (8, 8, 3, 0));
+        db.execute_batch(
+            "UPDATE conversations SET total_tokens=0; DELETE FROM token_deltas;
+            DELETE FROM app_meta WHERE key='token_deltas_v3';
+            INSERT INTO token_events(conversation_id,total_tokens) VALUES('example',0);",
+        )
+        .unwrap();
+        upgrade_token_usage(&db).unwrap();
+        assert_eq!(totals(), (8, 8, 3, 0));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_recalculation_is_atomic_preserves_unverifiable_totals_and_checks_component_mismatch()
+    {
+        let dir = std::env::temp_dir().join(format!("astrion-recalc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = DatabaseState::new(dir.join("db.sqlite")).unwrap();
+        let db = state.connect().unwrap();
+        db.execute_batch("INSERT INTO conversations(id,source_file,imported_at,total_tokens,project_override)
+            VALUES('has','a','',150,'example'),('old','b','',42,'legacy'),('none','c','',0,'legacy');
+            INSERT INTO token_events(conversation_id,total_tokens,input_tokens) VALUES('has',100,60),('has',0,0),('has',150,95),('old',0,0);
+            INSERT INTO token_deltas SELECT * FROM valid_token_deltas;").unwrap();
+        let summary = || crate::database::token_summary_for(&db, "").unwrap();
+        let before = summary();
+        assert_eq!(
+            (
+                before.mismatch_count,
+                before.unverified_tokens,
+                before.missing_usage
+            ),
+            (1, 42, 1)
+        );
+        let result = rebuild_token_usage(&db).unwrap();
+        assert_eq!((result.events, result.corrected_conversations), (2, 1));
+        let after = summary();
+        assert_eq!(
+            (
+                after.mismatch_count,
+                after.unverified_tokens,
+                after.total_tokens,
+                after.input_tokens
+            ),
+            (0, 42, 192, 95)
+        );
+        assert_eq!(after.undated_tokens, 150);
+        assert_eq!(rebuild_token_usage(&db).unwrap().corrected_conversations, 0);
+        db.execute_batch("UPDATE token_deltas SET total_delta=25;
+            CREATE TRIGGER fail_history BEFORE INSERT ON token_deltas BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        assert!(rebuild_token_usage(&db).is_err());
+        assert_eq!(summary().undated_tokens, 50);
+        assert_eq!(summary().mismatch_count, 1);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM token_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

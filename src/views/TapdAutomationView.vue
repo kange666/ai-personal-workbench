@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OperationNotice from "../components/OperationNotice.vue";
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import {
   executeTapdCodexJob, getTapdStatus, isTauriRuntime, listRepositoryAssets,
@@ -8,6 +9,7 @@ import {
   type TapdAutomationPreview, type TapdProjectConfig, type TapdStatus, type TapdWorkItem,
 } from "../services/backend";
 import { confirmAction } from "../utils/confirm";
+import { needsVerification, pendingLocalSteps, reviewSummary } from "../utils/tapdReview";
 
 const status = ref<TapdStatus>({ configured:false, source:"未配置", authMode:"token", workspaceId:"", workspaceName:"", owner:"", itemCount:0, warnings:[], autoFixEnabled:false, autoFixRepositoryPath:"", automationPaused:false, projects:[] });
 const items = ref<TapdWorkItem[]>([]);
@@ -22,6 +24,7 @@ const message = ref("");
 const error = ref("");
 const rulesOpen = ref(false);
 let timer = 0;
+let refreshing = false;
 
 const projects = computed(() => status.value.projects.filter((project) => project.enabled));
 const itemMap = computed(() => new Map(items.value.map((item) => [item.itemKey, item])));
@@ -33,11 +36,13 @@ const queueCounts = computed(() => ({
   review:autoJobs.value.filter((job) => job.status === "completed" && job.reviewStatus === "pending").length,
   failed:autoJobs.value.filter((job) => job.status === "failed").length,
   archived:autoJobs.value.filter((job) => job.reviewStatus === "accepted").length,
+  followUp:autoJobs.value.filter(job => needsVerification(job) || pendingLocalSteps(job).length).length,
 }));
 const visibleJobs = computed(() => autoJobs.value.filter((job) => {
   if (workspaceFilter.value !== "all" && job.workspaceId !== workspaceFilter.value) return false;
   if (queueFilter.value === "active") return ["queued","running"].includes(job.status);
   if (queueFilter.value === "review") return job.status === "completed" && job.reviewStatus === "pending";
+  if (queueFilter.value === "followUp") return Boolean(needsVerification(job) || pendingLocalSteps(job).length);
   if (queueFilter.value === "failed") return job.status === "failed";
   if (queueFilter.value === "archived") return job.reviewStatus === "accepted";
   return true;
@@ -65,7 +70,7 @@ function jobLabel(job: TapdCodexJob) {
   if (job.status === "queued") return "排队中";
   if (job.status === "running") return "执行中";
   if (job.status === "failed") return "失败";
-  if (job.reviewStatus === "accepted") return "已归档";
+  if (job.reviewStatus === "accepted" || needsVerification(job)) return reviewSummary(job);
   return "待人工确认";
 }
 function queueDuration(job: TapdCodexJob) {
@@ -132,9 +137,25 @@ async function syncAndQueue() {
     window.dispatchEvent(new CustomEvent("tapd-items-synced"));
   } catch(cause) { error.value=String(cause); } finally { loading.value=false; }
 }
+async function retryQueue() {
+  if (loading.value) return;
+  if (!status.value.projects?.length) return load();
+  jobs.value=await listTapdCodexJobs();
+}
+
+async function refreshQueue() {
+  if (refreshing || loading.value || !hasRunning.value) return;
+  refreshing = true;
+  try {
+    const current = jobs.value;
+    const latest = await listTapdCodexJobs();
+    if (current === jobs.value && !loading.value) jobs.value = latest;
+  } catch (cause) { error.value ||= String(cause); }
+  finally { refreshing = false; }
+}
 onMounted(async () => {
   await load();
-  timer=window.setInterval(() => { if (hasRunning.value) void load(); },3000);
+  timer = window.setInterval(refreshQueue, 3000);
 });
 onBeforeUnmount(() => window.clearInterval(timer));
 </script>
@@ -150,7 +171,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
         <button class="button primary" :disabled="loading || !status.configured" @click="syncAndQueue">{{ loading ? "处理中…" : "↻ 同步并检查队列" }}</button>
       </div>
     </header>
-    <div v-if="message || error" class="scan-message" :class="{error:Boolean(error)}">{{ error || message }}</div>
+    <OperationNotice v-model:error="error" v-model:message="message" :retry="retryQueue" :busy="loading" />
     <div v-if="status.automationPaused" class="automation-paused"><b>自动处理已暂停</b><span>缺陷仍会同步，但不会创建或执行新的自动任务；恢复后会重新评估暂停期间的变更。</span></div>
     <section class="automation-summary">
       <article class="panel"><small>排队</small><b>{{ queueCounts.queued }}</b><span>含等待手工开始</span></article>
@@ -159,8 +180,12 @@ onBeforeUnmount(() => window.clearInterval(timer));
       <article class="panel"><small>失败</small><b>{{ queueCounts.failed }}</b><span>查看原因后可重新执行</span></article>
     </section>
 
+    <div v-if="queueCounts.followUp" class="scan-message">
+      {{ queueCounts.followUp }} 项回写待核对或本地整理未完成
+      <button class="button secondary small" @click="workspaceFilter='all'; queueFilter='followUp'">查看进度</button>
+    </div>
     <section class="panel queue-section">
-      <header><div><b>自动处理队列</b></div><div class="queue-filters"><select v-model="workspaceFilter"><option value="all">全部项目</option><option v-for="project in projects" :key="project.workspaceId" :value="project.workspaceId">{{ project.workspaceName }}</option></select><select v-model="queueFilter"><option value="active">排队与执行中</option><option value="review">待人工确认</option><option value="failed">执行失败</option><option value="archived">已归档</option><option value="all">全部记录</option></select></div></header>
+      <header><div><b>自动处理队列</b></div><div class="queue-filters"><select v-model="workspaceFilter"><option value="all">全部项目</option><option v-for="project in projects" :key="project.workspaceId" :value="project.workspaceId">{{ project.workspaceName }}</option></select><select v-model="queueFilter"><option value="active">排队与执行中</option><option value="review">待人工确认</option><option value="followUp">核对和补做</option><option value="failed">执行失败</option><option value="archived">已归档</option><option value="all">全部记录</option></select></div></header>
       <div class="queue-head"><span>项目 / 缺陷</span><span>优先级 / 截止</span><span>触发原因</span><span>执行方式</span><span>状态 / 耗时</span><span>操作</span></div>
       <div v-for="job in visibleJobs" :key="job.id" class="queue-row">
         <span><b>{{ projectMap.get(job.workspaceId)?.workspaceName || "未知项目" }}</b><small>{{ itemMap.get(job.itemKey)?.title || `缺陷 #${job.itemId}` }}</small><small>#{{ job.itemId }} · {{ job.repositoryPath.replace(/^.*[\\/]/, "") }}</small></span>
@@ -168,7 +193,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
         <span><b>{{ job.triggerReason || "自动规则" }}</b><small>{{ formatTime(job.sourceModifiedAt) }}</small></span>
         <span><b>{{ job.executionMode === "automatic" ? "自动执行" : "手工开始" }}</b><small v-if="job.executionBlockReason" :title="job.executionBlockReason">{{ job.executionBlockReason }}</small></span>
         <span><em :class="job.status">{{ jobLabel(job) }}</em><small>{{ queueDuration(job) }}</small><small v-if="job.errorMessage" class="queue-error">{{ job.errorMessage }}</small></span>
-        <span><button v-if="['queued','failed'].includes(job.status)" class="button secondary small" :disabled="loading || status.automationPaused" @click="execute(job)">{{ job.status === "failed" ? "重新执行" : "开始执行" }}</button><RouterLink v-else-if="job.status==='completed'" class="button secondary small link-button" :to="{path:'/tapd',query:{project:job.workspaceId,item:job.itemId}}">查看与确认</RouterLink><i v-else>执行中</i></span>
+        <span><button v-if="['queued','failed'].includes(job.status)" class="button secondary small" :disabled="loading || status.automationPaused" @click="execute(job)">{{ job.status === "failed" ? "重新执行" : "开始执行" }}</button><RouterLink v-else-if="job.status==='completed'" class="button secondary small link-button" :to="{path:'/tapd',query:{project:job.workspaceId,item:job.itemId}}">{{ pendingLocalSteps(job).length ? "补做整理" : needsVerification(job) ? "核对结果" : job.reviewStatus === "accepted" ? "查看归档" : "查看与确认" }}</RouterLink><i v-else>执行中</i></span>
       </div>
       <p v-if="!visibleJobs.length" class="panel-empty">当前筛选条件下没有自动处理记录。</p>
     </section>

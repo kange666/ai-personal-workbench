@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { relaunch } from "@tauri-apps/plugin-process";
-import { computed, onMounted, ref, shallowRef } from "vue";
+import { computed, onMounted, ref, shallowRef, watch } from "vue";
+import { syncTarget } from "../utils/developmentIssues";
+import { copyReason, publicError } from "../utils/feedback";
+import OperationNotice from "../components/OperationNotice.vue";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useRoute } from "vue-router";
@@ -36,6 +39,7 @@ import {
   restoreDatabaseBackup,
   revealLocalFile,
   saveDeepSeekKey,
+  saveAiModels,
   saveApifoxToken,
   saveQqEmailConfig,
   saveTapdCredentials,
@@ -45,6 +49,7 @@ import {
   testQqEmail,
   testTapdConnection,
   type AiStatus,
+  type AiFeatureModels,
   type ApifoxCredentialStatus,
   type BackupStatus,
   type EmailNotificationStatus,
@@ -56,6 +61,13 @@ import {
 
 const route = useRoute();
 const status = ref<AiStatus>({ configured: false, source: "未配置", model: "deepseek-v4-flash" });
+const modelFields = [
+  { key: "commit", label: "提交信息" },
+  { key: "report", label: "报告总结" },
+  { key: "knowledge", label: "知识问答" },
+] as const;
+const modelDraft = ref<AiFeatureModels>({commit:"", report:"", knowledge:""});
+const modelDirty = ref(false);
 const apifoxStatus = ref<ApifoxCredentialStatus>({ configured:false, source:"未配置" });
 const apifoxToken = ref("");
 const key = ref("");
@@ -99,6 +111,16 @@ const backupStatus = ref<BackupStatus>({ databasePath:"", backupDirectory:"", ba
 const diagnostics = ref<BackgroundTaskStatus[]>([]);
 const diagnosticsLoading = ref(false);
 const diagnosticsError = ref("");
+const diagnosticsPanel=ref<HTMLDetailsElement>();
+const copyResult=ref<Record<string,string>>({});
+async function copyDiagnostic(task:BackgroundTaskStatus){
+  copyResult.value[task.id]=await copyReason(task.name+" · "+task.errorMessage);
+}
+function showSyncCenter(){
+  activeSettingsSection.value="access";
+  if (diagnosticsPanel.value) diagnosticsPanel.value.open=true;
+  window.requestAnimationFrame(()=>diagnosticsPanel.value?.scrollIntoView?.({block:"nearest"}));
+}
 async function refreshDiagnostics() {
   if (!isTauriRuntime() || diagnosticsLoading.value) return;
   diagnosticsLoading.value=true; diagnosticsError.value="";
@@ -157,7 +179,10 @@ async function refresh() {
   }
   void backgroundRequest(checkForUpdates).then(value=>{ updateStatus.value=value; }).catch(()=>{ updateHint.value="版本检查失败，可点击重新检查。"; });
   await Promise.all([
-    read("AI设置",getAiStatus,value=>{status.value=value;}),
+    read("AI 设置",getAiStatus,value=>{
+      status.value=value;
+      if (!modelDirty.value && value.models) modelDraft.value={...value.models};
+    }),
     read("接口文档设置",getApifoxCredentialStatus,value=>{apifoxStatus.value=value;}),
     read("TAPD设置",getTapdStatus,value=>{tapdStatus.value=value;tapdAuthMode.value=value.authMode;tapdOwner.value=value.owner;}),
     read("邮件设置",getEmailNotificationStatus,value=>{emailStatus.value=value;}),
@@ -316,9 +341,22 @@ async function save() {
   catch (cause) { error.value = String(cause); }
   finally { loading.value = false; }
 }
-async function test() {
+async function persistModels() {
+  error.value = ""; message.value = "";
+  if (!isTauriRuntime()) { error.value = "请在桌面端保存模型。"; return; }
+  loading.value = true;
+  try {
+    const saved = await saveAiModels({...modelDraft.value});
+    modelDraft.value={...saved};
+    status.value.models=saved;
+    modelDirty.value=false;
+    message.value="模型设置已保存，下次生成时生效。";
+  } catch (cause) { error.value=String(cause); }
+  finally { loading.value=false; }
+}
+async function test(model?: string) {
   loading.value = true; error.value = ""; message.value = "";
-  try { message.value = await testDeepSeek(); }
+  try { message.value = await testDeepSeek(model); }
   catch (cause) { error.value = String(cause); }
   finally { loading.value = false; }
 }
@@ -366,7 +404,9 @@ function toggleMenuVisibility(path:string) {
   message.value=hidden.has(path) ? "菜单已隐藏，可随时在这里恢复显示。" : "菜单已恢复显示。";
 }
 
+watch(()=>route.query.section,value=>{ if(value==="sync") showSyncCenter(); });
 onMounted(() => {
+  if (route.query.section==="sync") showSyncCenter();
   if (route.query.vip === "required") {
     activeSettingsSection.value = "access";
     message.value = "内容工坊和视频中心属于 VIP 功能，请先输入 VIP 码启用。";
@@ -378,7 +418,7 @@ onMounted(() => {
 <template>
   <div class="view settings-view">
     <header class="page-header settings-page-header"><div><h1>设置</h1><p>管理界面偏好、本机服务与数据保护</p></div></header>
-    <div v-if="message || error" class="scan-message settings-message" :class="{ error: Boolean(error) }">{{ error || message }}</div>
+    <OperationNotice class="settings-message" v-model:error="error" v-model:message="message" :retry="refresh" :busy="loading" retry-label="重读设置" />
     <div class="settings-workspace">
       <aside class="panel settings-navigation" aria-label="设置分类">
         <header><b>设置中心</b><small>选择需要调整的类别</small></header>
@@ -432,7 +472,27 @@ onMounted(() => {
         </section>
 
         <section v-show="activeSettingsSection==='services'" class="settings-pane settings-service-list">
-          <article class="panel settings-card ai-settings"><div><h2>DeepSeek</h2><p>用于报告润色和知识问答；未配置时本地规则生成仍可使用。</p></div><span class="settings-status" :class="{ ready:status.configured }">{{ status.configured ? `已配置 · ${status.source}` : '未配置' }}</span><label>模型<input :value="status.model" disabled></label><label>API Key<input v-model="key" type="password" autocomplete="off" placeholder="输入后保存；页面不会读取或显示旧密钥"></label><div class="settings-actions"><button v-if="status.configured" class="button secondary" :disabled="loading" @click="test">测试连接</button><button v-if="status.configured && status.source !== '环境变量'" class="button secondary danger-button" :disabled="loading" @click="clear">删除密钥</button><button class="button primary" :disabled="loading || !key.trim()" @click="save">保存到凭据库</button></div><small>仅发送当前报告正文或已确认知识；AI 总结独立保存，不替换原文；不上传原始日志</small></article>
+          <article class="panel settings-card ai-settings">
+            <div><h2>DeepSeek</h2><p>提交信息、报告总结和知识问答可分别设置模型。AI 不可用时仍可使用本地建议和摘录。</p></div>
+            <span class="settings-status" :class="{ ready:status.configured }">{{ status.configured ? `已配置 · ${status.source}` : '未配置' }}</span>
+            <label>API Key<input v-model="key" type="password" autocomplete="off" placeholder="输入新密钥，旧密钥不会回显"></label>
+            <div class="settings-actions">
+              <button v-if="status.configured" class="button secondary" :disabled="loading" @click="test()">测试连接</button>
+              <button v-if="status.configured && status.source !== '环境变量'" class="button secondary danger-button" :disabled="loading" @click="clear">删除密钥</button>
+              <button class="button primary" :disabled="loading || !key.trim()" @click="save">保存到凭据库</button>
+            </div>
+            <p>填写服务支持的模型名称，留空沿用 {{ status.model }}。测试只发送连接检查短句。</p>
+            <div v-for="field in modelFields" :key="field.key" class="feature-model-row">
+              <label>{{ field.label }}<input v-model="modelDraft[field.key]" :data-model="field.key" autocomplete="off" maxlength="80"
+                :placeholder="status.model" :disabled="loading" @input="modelDirty=true"></label>
+              <button v-if="status.configured" class="button secondary" :disabled="loading" @click="test(modelDraft[field.key])">测试</button>
+            </div>
+            <div class="settings-actions">
+              <button class="button secondary" :disabled="loading" @click="modelDraft={commit:'',report:'',knowledge:''};modelDirty=true">清空自定义名称</button>
+              <button class="button primary save-models" :disabled="loading || !modelDirty" @click="persistModels">保存模型</button>
+            </div>
+            <small>仅在使用对应 AI 功能时发送所需内容。模型设置不会更改服务地址、密钥或本机 Codex 模型。</small>
+          </article>
           <article class="panel settings-card tapd-settings"><div><h2>TAPD OpenAPI</h2><p>一个凭据可供多个项目共用；项目、负责人和自动规则分别在 TAPD 工作与自动处理菜单中配置。</p></div><span class="settings-status" :class="{ready:tapdStatus.configured}">{{ tapdStatus.configured ? `已配置 · ${tapdStatus.authMode==='token'?'个人访问令牌':'API 账号'} · ${tapdStatus.source}` : '未配置' }}</span><label>认证方式<select v-model="tapdAuthMode"><option value="token">个人访问令牌（推荐）</option><option value="basic">OpenAPI 用户名和 API 密码</option></select></label><label v-if="tapdAuthMode==='token'">个人访问令牌<input v-model="tapdAccessToken" type="password" autocomplete="off" placeholder="粘贴 TAPD 个人访问令牌；保存后不再回显"></label><template v-else><label>API 用户名<input v-model="tapdUser" autocomplete="off" placeholder="TAPD 开放平台 API 账号"></label><label>API 密码<input v-model="tapdPassword" type="password" autocomplete="off" placeholder="保存后不再回显"></label></template><div class="settings-actions"><button v-if="tapdStatus.configured" class="button secondary" :disabled="loading" @click="testTapd">测试连接</button><button v-if="tapdStatus.configured && tapdStatus.source!=='环境变量'" class="button secondary danger-button" :disabled="loading" @click="clearTapd">删除凭据</button><button class="button primary" :disabled="loading || (tapdAuthMode==='token' ? !tapdAccessToken.trim() : !tapdUser.trim() || !tapdPassword.trim())" @click="saveTapd">保存到凭据库</button></div><small>仅同步缺陷；人工确认完成后回写</small></article>
           <article class="panel settings-card apifox-settings"><div><h2>Apifox 开放 API</h2><p>用于接口文档中心只读同步多个项目的 OpenAPI 文档。</p></div><span class="settings-status" :class="{ready:apifoxStatus.configured}">{{ apifoxStatus.configured ? `已配置 · ${apifoxStatus.source}` : '未配置' }}</span><label>API 访问令牌<input v-model="apifoxToken" type="password" autocomplete="off" placeholder="粘贴 Apifox API 访问令牌；保存后不再回显"></label><div class="settings-actions"><RouterLink class="button secondary link-button" to="/api-docs">打开接口文档</RouterLink><button v-if="apifoxStatus.configured" class="button secondary danger-button" :disabled="loading" @click="clearApifox">删除令牌</button><button class="button primary" :disabled="loading || !apifoxToken.trim()" @click="saveApifox">保存到凭据库</button></div><small>同步后的接口文档会脱敏并缓存在本机</small></article>
         </section>
@@ -450,12 +510,26 @@ onMounted(() => {
           <article class="panel settings-card vip-settings"><div><h2>VIP 功能</h2><p>启用内容工坊和视频中心</p></div><span class="settings-status" :class="{ ready:vipStatus.active }">{{ vipStatus.active ? '已启用' : '未启用' }}</span><label v-if="!vipStatus.active">VIP 码<input v-model="vipCode" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="请输入 4 位 VIP 码" @keyup.enter="enableVip"></label><div class="settings-actions"><button v-if="!vipStatus.active" class="button primary" :disabled="loading || vipCode.length !== 4" @click="enableVip">启用 VIP</button><button v-else class="button secondary" :disabled="loading" @click="disableVip">关闭 VIP</button></div></article>
           <article class="panel settings-card update-settings"><div><h2>版本更新</h2><p>验证签名后安装；安装前自动备份</p></div><span class="settings-status" :class="{ ready:!updateStatus.updateAvailable, warning:updateStatus.updateAvailable }">当前 V{{ updateStatus.currentVersion || '—' }}</span><div class="update-summary"><b>{{ updateStatus.message }}</b><small v-if="updateStatus.latestVersion">线上版本 {{ updateStatus.latestVersion }}</small></div><div v-if="updateBusy || updatePhase==='ready'" class="update-progress"><span><b>{{ updatePhase==='checking' ? '正在验证更新包' : updatePhase==='backing-up' ? '正在备份本地数据' : updatePhase==='downloading' ? '正在下载更新' : updatePhase==='installing' ? '正在安装更新' : '更新包已验证' }}</b><em v-if="updatePhase==='downloading' && updateTotal">{{ updateProgress }}%</em></span><div v-if="updatePhase==='downloading'"><i :style="{width:`${updateProgress}%`}"></i></div><small v-if="updatePhase==='downloading'">{{ formatUpdateBytes(updateDownloaded) }}<template v-if="updateTotal"> / {{ formatUpdateBytes(updateTotal) }}</template></small><small v-else-if="updatePhase==='ready'">签名校验将在安装时再次执行。</small><small v-if="updateHint">{{ updateHint }}</small></div><div class="settings-actions"><button class="button secondary" :disabled="loading || updateBusy" @click="refreshUpdateStatus">重新检查</button><button v-if="updateStatus.updateAvailable" class="button primary" :disabled="updateBusy" @click="installAvailableUpdate">{{ updatePhase==='checking' ? '验证中…' : updatePhase==='backing-up' ? '备份中…' : updatePhase==='downloading' ? (updateTotal ? `下载 ${updateProgress}%` : '正在下载…') : updatePhase==='installing' ? '正在启动安装器…' : '一键更新并重启' }}</button><button v-if="updateStatus.updateAvailable && updateStatus.installerUrl && (updatePhase==='downloading' || updatePhase==='error')" class="button secondary" @click="openUpdateUrl(updateStatus.installerUrl)">手工下载</button></div></article>
           <details class="panel settings-card-wide data-safety-collapsible" open><summary><div><h2>本地数据保护</h2><p>每日首次启动备份，保留最近 10 份</p></div><span class="settings-status ready">{{ backupStatus.backups.length }} 份可用</span><span class="settings-collapse-label"></span></summary><div class="data-safety-body"><div class="settings-actions"><button class="button primary" :disabled="loading" @click="createBackup">立即备份</button><button class="button secondary" :disabled="loading" @click="exportBackup">导出到文档</button></div><div v-if="backupStatus.backups.length" class="backup-list"><article v-for="item in backupStatus.backups" :key="item.path"><span><b>{{ backupKind(item.kind) }}</b><small>{{ backupTime(item.createdAt) }} · {{ backupSize(item.sizeBytes) }}</small></span><button class="text-button" @click="locateBackup(item.path)">定位</button><button class="text-button danger-text" :disabled="loading" @click="restoreBackup(item.path)">恢复</button></article></div><small v-else>尚无备份；点击“立即备份”即可创建第一份。</small></div></details>
-          <details class="panel settings-card-wide data-safety-collapsible diagnostic-settings" @toggle="($event.target as HTMLDetailsElement).open && refreshDiagnostics()">
-            <summary><div><h2>运行诊断</h2><p>本机后台任务的最近状态；日志不含对话正文、账号和令牌</p></div><span class="settings-collapse-label"></span></summary>
+          <details ref="diagnosticsPanel" class="panel settings-card-wide data-safety-collapsible diagnostic-settings" @toggle="($event.target as HTMLDetailsElement).open && refreshDiagnostics()">
+            <summary><div><h2>数据同步状态中心</h2><p>运行诊断涵盖手动和后台同步。接口项目只把全量核对通过计为完整成功。</p></div><span class="settings-collapse-label"></span></summary>
             <div class="data-safety-body">
               <div class="settings-actions"><button class="button secondary" :disabled="diagnosticsLoading" @click="refreshDiagnostics">{{ diagnosticsLoading ? '读取中…' : '刷新诊断' }}</button></div>
               <p v-if="diagnosticsError" role="alert">{{ diagnosticsError }}</p>
-              <div v-if="diagnostics.length" class="backup-list"><article v-for="task in diagnostics" :key="task.id"><span><b>{{ task.name }} · {{ task.running ? '运行中' : task.errorMessage ? '异常' : '正常' }}</b><small>最近成功：{{ task.lastSuccessAt ? backupTime(task.lastSuccessAt) : '尚无' }} · 耗时 {{ task.durationMs }} ms</small><small v-if="task.errorMessage">{{ task.errorMessage }}</small></span></article></div>
+              <div v-if="diagnostics.length" class="backup-list sync-center">
+                <article v-for="task in diagnostics" :key="task.id">
+                  <span><b>{{ task.name }} · {{ task.running ? '运行中' : task.errorMessage ? '需处理' : task.lastSuccessAt ? '成功' : '尚未完成' }}</b>
+                    <small>最近成功 {{ task.lastSuccessAt ? backupTime(task.lastSuccessAt) : '暂无记录' }}
+                      <template v-if="task.finishedAt"> · 最近完成 {{backupTime(task.finishedAt)}}</template>
+                      <template v-if="task.durationMs"> · 耗时 {{task.durationMs}} ms</template>
+                    </small>
+                    <small v-if="task.errorMessage" class="sync-warning">{{ publicError(task.errorMessage) }}</small>
+                  </span>
+                  <div class="settings-actions">
+                    <button v-if="task.errorMessage" class="button secondary small" @click="copyDiagnostic(task)">{{copyResult[task.id] || '复制原因'}}</button>
+                    <RouterLink v-if="task.id!=='daily-backup'" class="button secondary small link-button" :to="syncTarget(task.id)">查看模块</RouterLink>
+                  </div>
+                </article>
+              </div>
               <small v-else-if="!diagnosticsLoading && !diagnosticsError">本次启动尚无后台任务记录。隔离审查模式不会自动执行后台任务。</small>
             </div>
           </details>
@@ -466,6 +540,14 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.sync-center article{flex-wrap:wrap;gap:8px}
+.sync-center article>span{min-width:0;flex:1 1 240px;overflow-wrap:anywhere}
+.sync-center .sync-warning{color:var(--danger);user-select:text}
+.settings-pane .sync-center{min-height:130px;max-height:max(230px,calc(100vh - 380px))}
+.feature-model-row { display:flex; gap:10px; align-items:flex-end; min-width:0 }
+.feature-model-row label { flex:1; min-width:0 }
+.feature-model-row input { width:100%; min-width:0; box-sizing:border-box }
+.feature-model-row .button { flex:none }
 .settings-view{min-width:0}
 .settings-page-header{min-height:64px;margin-bottom:10px}
 .settings-page-header p{margin:5px 0 0;color:var(--muted)}

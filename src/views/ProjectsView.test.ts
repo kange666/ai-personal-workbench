@@ -6,6 +6,7 @@ import type { GitRepositoryStatus } from "../services/backend";
 const backend = vi.hoisted(() => ({
   listRepositoryAssets: vi.fn(), listRunningRepositoryProjects: vi.fn(),
   getGitRepositoryStatus: vi.fn(), switchGitRepositoryBranch: vi.fn(), mergeGitRepositoryBranch: vi.fn(),
+  getProjectOverview: vi.fn(), generateReport: vi.fn(),
   getRepositoryAssetDetails: vi.fn(), fetchGitRepository: vi.fn(),
   getGitRepositoryFileDiff: vi.fn(), discardGitRepositoryChanges: vi.fn(),
   getGitRepositoryCommitFiles: vi.fn(), getGitRepositoryCommitFileDiff: vi.fn(),
@@ -42,6 +43,7 @@ async function renderView() {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: "/projects", component: ProjectsView },
     { path: "/project-mapping", component: { template: "<div/>" } },
+    ...["/api-docs", "/testing", "/tokens", "/reports", "/knowledge", "/work-records", "/tasks", "/tapd"].map(path => ({ path, component:{ template:"<div/>" } })),
   ] });
   await router.push("/projects");
   await router.isReady();
@@ -57,6 +59,12 @@ beforeEach(() => {
   backend.switchGitRepositoryBranch.mockResolvedValue({ message: "已切换到 feature 分支。", output: "", commitHash: "" });
   backend.mergeGitRepositoryBranch.mockResolvedValue({ message: "远端分支已合并。", output: "", commitHash: "abc1234" });
   backend.getRepositoryAssetDetails.mockResolvedValue({ conversations: [], commits: [], associations: [], nextAction: "" });
+  backend.getProjectOverview.mockResolvedValue({
+    name:"示例 #A", ambiguous:false, minutes:85, tokens:1286,
+    api:{ sourceId:"a", status:"partial", added:3, updated:2, removed:0 },
+    tapd:[{ id:"101", name:"本地缺陷", pending:2, syncFailed:false }],
+    tasks:[{id:"task-1",title:"处理列表"}],failedTests:[{id:"run-1",title:"订单列表"}],
+  });
   backend.fetchGitRepository.mockResolvedValue({ message: "远程状态已更新。", output: "", commitHash: "" });
   backend.discardGitRepositoryChanges.mockResolvedValue({ message: "已放弃 1 个选中文件的本地修改。", output: "", commitHash: "" });
   backend.getGitRepositoryCommitFiles.mockResolvedValue([]);
@@ -78,6 +86,42 @@ afterEach(() => {
 });
 
 describe("项目资产列表操作", () => {
+  it("项目概览按身份打开关联模块并生成项目周报，不触发 Git 远程刷新", async () => {
+    backend.generateReport.mockResolvedValue({id:"weekly"});
+    await renderView();
+    expect(backend.getProjectOverview).not.toHaveBeenCalled();
+    await wrapper.get(".asset-table tbody tr").trigger("click");
+    await flushPromises();
+    expect(backend.getProjectOverview).toHaveBeenCalledWith(projectPath);
+    const space=wrapper.get(".project-space");
+    expect(space.text()).toContain("1 小时 25 分");
+    expect(space.text()).toContain("新增 3 · 修改 2");
+    expect(space.text()).toContain("测试未通过 · 订单列表");
+    const links=space.findAll("a").map(link=>decodeURIComponent(link.attributes("href") || ""));
+    expect(links).toContain("/tapd?project=101");
+    expect(links).toContain("/knowledge?project=示例+#A");
+    expect(links).toContain("/testing?project="+projectPath+"&run=run-1");
+    expect(links).toContain("/api-docs?projectPath="+projectPath+"&history=1");
+    await space.findAll("button").find(button=>button.text()==="生成项目周报")!.trigger("click");
+    await flushPromises();
+    expect(backend.generateReport).toHaveBeenCalledWith("weekly",new Date().toLocaleDateString("sv-SE"),"示例 #A");
+    expect(backend.fetchGitRepository).not.toHaveBeenCalled();
+  });
+
+  it("无法确定同名项目时不生成混合报告，概览读取失败不替换原有详情", async () => {
+    backend.getProjectOverview.mockRejectedValueOnce(new Error("概览读取异常"))
+      .mockResolvedValueOnce({name:"同名",ambiguous:true,minutes:null,tokens:0,api:null,tapd:[],failedTests:[],tasks:[]});
+    await renderView();
+    await wrapper.get(".asset-table tbody tr").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".project-space").text()).toContain("概览读取异常");
+    expect(wrapper.find(".runtime-console").exists()).toBe(true);
+    await wrapper.get(".project-space .text-button").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".project-space").text()).toContain("同名项目尚未区分");
+    expect(wrapper.get(".project-space").text()).not.toContain("生成项目周报");
+  });
+
   it("存活进程编译恢复时刷新工作状态，普通日志轮询不重复加载资产", async () => {
     vi.useFakeTimers();
     const process = { projectPath, projectName: "示例项目", processId: 100, status: "failed", localUrl: "http://localhost:82/", errorMessage: "[vite] Internal server error", startedAt: "2026-09-14T01:00:00Z", logExcerpt: "", logPath: "", command: "npm run dev" };
@@ -227,7 +271,7 @@ describe("项目资产列表操作", () => {
     expect(wrapper.get(".scan-message.error").text()).toContain("未找到 VS Code");
   });
 
-  it("操作成功或失败提示显示 3 秒后自动关闭", async () => {
+  it("成功提示自动关闭，错误保留供用户处理", async () => {
     vi.useFakeTimers();
     await renderView();
 
@@ -247,7 +291,7 @@ describe("项目资产列表操作", () => {
     expect(wrapper.get(".scan-message.error").text()).toContain("未找到 VS Code");
     vi.advanceTimersByTime(3000);
     await wrapper.vm.$nextTick();
-    expect(wrapper.find(".scan-message").exists()).toBe(false);
+    expect(wrapper.get(".scan-message.error").text()).toContain("未找到 VS Code");
   });
 
   it("项目抽屉不显示英文标识，并按指定顺序单行展示头部操作", async () => {
@@ -341,6 +385,97 @@ describe("项目资产列表操作", () => {
     expect(backend.discardGitRepositoryChanges).toHaveBeenCalledWith(projectPath, ["src/a.ts"]);
   });
 
+  it("后台刷新期间保留选择，等待完成后只提交已选暂存文件", async () => {
+    let finish!: (value: unknown) => void;
+    backend.fetchGitRepository.mockImplementationOnce(() => new Promise(resolve => finish = resolve));
+    backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({
+      remoteUrl: "https://example.test/repo", hasUncommittedChanges: true, stagedRevision:"snapshot",
+      changedFiles: ["src/a.ts","src/b.ts"].map(path => ({path,indexStatus:"M",worktreeStatus:"M",label:"部分暂存"})),
+    }));
+    await renderView();
+    await wrapper.findAll(".asset-row-actions button")[1].trigger("click");
+    await flushPromises();
+    await wrapper.findAll('.git-changed-file-entry input[type="checkbox"]')[0].setValue(true);
+    await wrapper.get('textarea[aria-label="手动提交信息"]').setValue("修正组件");
+    await wrapper.get(".manual-commit-editor .button.primary").trigger("click");
+    await flushPromises();
+    expect(backend.commitGitPlanGroup).not.toHaveBeenCalled();
+    finish({message:"更新完成",output:""});
+    await flushPromises();
+    expect(backend.generateCommitPlan).toHaveBeenCalledWith(projectPath,"single",false,["src/a.ts"],"snapshot");
+    expect(backend.stageGitRepositoryChanges).not.toHaveBeenCalled();
+    expect(backend.commitGitPlanGroup).toHaveBeenCalledWith(projectPath,"group","修正组件","head:tree","snapshot");
+  });
+
+  it("分区勾选不整文件添加部分暂存；重新选择后不能提交未选中的旧分组", async () => {
+    backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({
+      hasUncommittedChanges: true, stagedRevision: "stamp",
+      changedFiles: [
+        { path: "a.ts", indexStatus: "M", worktreeStatus: "M", label: "修改" },
+        { path: "b.ts", indexStatus: "A", worktreeStatus: " ", label: "增加" },
+        { path: "c.ts", indexStatus: "?", worktreeStatus: "?", label: "未跟踪" },
+      ],
+    }));
+    const plan = await backend.generateCommitPlan();
+    plan.groupingMode = "feature";
+    plan.groups[0].files = ["a.ts", "b.ts"];
+    backend.generateCommitPlan.mockClear();
+    await renderView();
+    await wrapper.findAll(".asset-row-actions button")[1].trigger("click");
+    await flushPromises();
+    expect(wrapper.findAll(".git-changed-file-entry")).toHaveLength(3);
+    await wrapper.get('[aria-label="全选已暂存"]').setValue(true);
+    expect(wrapper.get<HTMLInputElement>('[aria-label="选择 c.ts"]').element.checked).toBe(false);
+    await wrapper.findAll(".commit-grouping-switch button")[1].trigger("click");
+    await wrapper.get(".commit-plan-actions>.button").trigger("click");
+    await flushPromises();
+    expect(backend.generateCommitPlan).toHaveBeenCalledWith(projectPath, "feature", true, ["a.ts", "b.ts"], "stamp");
+    expect(backend.stageGitRepositoryChanges).not.toHaveBeenCalled();
+    await wrapper.get('[aria-label="选择 b.ts"]').setValue(false);
+    expect(wrapper.get<HTMLButtonElement>(".commit-plan-summary .primary").element.disabled).toBe(true);
+    await wrapper.get('[aria-label="选择 b.ts"]').setValue(true);
+    await wrapper.get(".commit-plan-summary .primary").trigger("click");
+    await flushPromises();
+    expect(backend.commitGitPlanGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it("等待自动更新时关闭抽屉会取消待执行的提交，再打开保留草稿", async () => {
+    let finish!: (value: unknown) => void;
+    backend.fetchGitRepository.mockImplementationOnce(() => new Promise(resolve => finish = resolve));
+    backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({
+      remoteUrl: "https://example.test/repo", hasUncommittedChanges:true,
+      changedFiles:[{path:"src/a.ts",indexStatus:"M",worktreeStatus:" ",label:"修改"}],
+    }));
+    await renderView();
+    const open = () => wrapper.findAll(".asset-row-actions button")[1].trigger("click");
+    await open();
+    await flushPromises();
+    await wrapper.get(".manual-commit-editor textarea").setValue("原始草稿");
+    await wrapper.get(".manual-commit-editor .primary").trigger("click");
+    await wrapper.get(".drawer-action-button.close").trigger("click");
+    await open();
+    await flushPromises();
+    finish({message:"更新完成",output:""});
+    await flushPromises();
+    expect(backend.commitGitPlanGroup).not.toHaveBeenCalled();
+    expect(backend.generateCommitPlan).not.toHaveBeenCalled();
+    expect(wrapper.get<HTMLTextAreaElement>(".manual-commit-editor textarea").element.value).toBe("原始草稿");
+  });
+
+  it("重新读取仓库状态可以从错误恢复，反馈中不暴露远程凭据", async () => {
+    await renderView();
+    await wrapper.findAll(".asset-row-actions button")[1].trigger("click");
+    await flushPromises();
+    backend.getGitRepositoryStatus.mockRejectedValueOnce(new Error("读取 https://actor:demo@example.test/repo?token=dummy 失败"));
+    await wrapper.get(".git-dashboard header button").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".drawer-git-feedback").text()).not.toContain("dummy");
+    expect(wrapper.get(".drawer-git-feedback").text()).not.toContain("actor");
+    await wrapper.get(".drawer-git-feedback button").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".drawer-git-feedback").exists()).toBe(false);
+  });
+
   it("已暂存文件可直接输入提交信息并提交，不调用 AI", async () => {
     backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({
       hasUncommittedChanges: true,
@@ -355,8 +490,8 @@ describe("项目资产列表操作", () => {
     await wrapper.get(".manual-commit-editor .button.primary").trigger("click");
     await flushPromises();
 
-    expect(backend.generateCommitPlan).toHaveBeenCalledWith(projectPath, "single", false);
-    expect(backend.commitGitPlanGroup).toHaveBeenCalledWith(projectPath, "group", commitMessage);
+    expect(backend.generateCommitPlan).toHaveBeenCalledWith(projectPath, "single", false, ["src/a.ts"], undefined);
+    expect(backend.commitGitPlanGroup).toHaveBeenCalledWith(projectPath, "group", commitMessage, "head:tree", undefined);
   });
 
   it("AI 生成时保留手动标题并追加修改明细", async () => {
@@ -379,13 +514,13 @@ describe("项目资产列表操作", () => {
     await aiButton.trigger("click");
     await flushPromises();
 
-    expect(backend.generateCommitPlan).toHaveBeenCalledWith(projectPath, "single", true);
+    expect(backend.generateCommitPlan).toHaveBeenCalledWith(projectPath, "single", true, ["src/a.ts"], undefined);
     expect((input.element as HTMLTextAreaElement).value).toBe(
       "feat(projects): 使用自定义提交标题\n\n- 新增手动提交入口\n- AI 建议追加到已有内容",
     );
   });
 
-  it("智能提交替换手写内容，一次点击后自动提交完整明细并推送", async () => {
+  it("智能提交保留手写文本，预览确认后先提交到本地再同步", async () => {
     backend.generateCommitPlan.mockResolvedValue({
       id: "plan", expectedState: "head:tree", repositoryPath: projectPath, status: "suggested", riskLevel: "低", summary: "修改附件显示",
       groupingMode: "single", generator: "deepseek", model: "test-model", generationWarning: "", excludedFiles: [], createdAt: new Date().toISOString(),
@@ -415,27 +550,30 @@ describe("项目资产列表操作", () => {
     await smartButton.trigger("click");
     await flushPromises();
 
-    expect(wrapper.find(".smart-commit-review").exists()).toBe(false);
-    expect(wrapper.text()).not.toContain("确认提交并推送");
-    expect(backend.generateCommitPlan).toHaveBeenCalledWith(projectPath, "single", true);
-    const smartSuggestion = "refactor(safe): 调整附件显示\n\n- 修改附件标签为电子附件\n- 调整附件列宽";
-    expect((wrapper.get('textarea[aria-label="手动提交信息"]').element as HTMLTextAreaElement).value).toBe("");
+    expect(wrapper.find(".smart-commit-review").exists()).toBe(true);
+    expect(backend.commitGitPlanGroup).not.toHaveBeenCalled();
+    expect(backend.pushGitRepository).not.toHaveBeenCalled();
+    expect(backend.generateCommitPlan).toHaveBeenCalledWith(projectPath, "single", true, ["src/a.ts"], undefined);
+    expect((wrapper.get(".smart-commit-review textarea").element as HTMLTextAreaElement).value).toBe(manualSuggestion);
+    const smartSuggestion = manualSuggestion + "\n- 已核对附件";
+    await wrapper.get(".smart-commit-review textarea").setValue(smartSuggestion);
+    await wrapper.get(".confirm-sync").trigger("click");
+    await flushPromises();
     expect(wrapper.get(".smart-commit-message pre").text()).toBe(smartSuggestion);
-    expect(wrapper.get(".smart-commit-message pre").text()).not.toContain("我的说明");
-    expect(backend.commitGitPlanGroup).toHaveBeenCalledExactlyOnceWith(projectPath, "group", smartSuggestion, "head:tree");
+    expect(backend.commitGitPlanGroup).toHaveBeenCalledExactlyOnceWith(projectPath, "group", smartSuggestion, "head:tree", undefined);
     expect(backend.pushGitRepository).toHaveBeenCalledExactlyOnceWith(projectPath, "abcdef123456:tree");
 
     const order = [
-      backend.fetchGitRepository,
       backend.generateCommitPlan,
       backend.commitGitPlanGroup,
+      backend.fetchGitRepository,
       backend.smartSyncGitRepository,
       backend.pushGitRepository,
     ].map((mock) => mock.mock.invocationCallOrder[0]);
     expect(order).toEqual([...order].sort((left, right) => left - right));
     expect(backend.smartSyncGitRepository).toHaveBeenCalledExactlyOnceWith(projectPath, [], "ai", expect.any(Function), "abcdef123456:tree");
     expect(wrapper.findAll(".smart-commit-progress li b").map((item) => item.text())).toEqual([
-      "添加选中文件到暂存区", "更新远程状态", "AI 生成提交信息", "提交本地代码", "拉取远程代码", "AI 智能合并冲突", "完成合并提交", "推送远程",
+      "核对暂存范围", "生成提交信息", "本地提交", "更新远程状态", "拉取远程代码", "处理冲突", "完成合并提交", "推送远程",
     ]);
     expect(wrapper.get(".smart-commit-progress").classes()).toContain("completed");
     expect(wrapper.get(".smart-commit-progress").text()).toContain("100%");
@@ -450,6 +588,8 @@ describe("项目资产列表操作", () => {
     await flushPromises();
     await wrapper.get('.git-changed-file-entry input[type="checkbox"]').setValue(true);
     await wrapper.get(".smart-commit-button").trigger("click");
+    await flushPromises();
+    await wrapper.get(".confirm-sync").trigger("click");
     await flushPromises();
     expect(wrapper.get(".smart-conflict-choice").text()).toContain("本地提交已保留");
     expect(backend.generateCommitPlan).toHaveBeenCalledTimes(1);
@@ -471,8 +611,12 @@ describe("项目资产列表操作", () => {
     await wrapper.findAll(".asset-row-actions button")[1].trigger("click");
     await flushPromises();
     await wrapper.get('.git-changed-file-entry input[type="checkbox"]').setValue(true);
-    expect(wrapper.get(".smart-commit-button").attributes("disabled")).toBeDefined();
-    expect(wrapper.get(".smart-commit-button").attributes("title")).toContain("部分暂存");
+    await wrapper.get(".smart-commit-button").trigger("click");
+    await flushPromises();
+    await wrapper.get(".confirm-local").trigger("click");
+    await flushPromises();
+    expect(backend.commitGitPlanGroup).toHaveBeenCalledTimes(1);
+    expect(backend.pushGitRepository).not.toHaveBeenCalled();
     expect(backend.stageGitRepositoryChanges).not.toHaveBeenCalled();
   });
 
@@ -493,7 +637,9 @@ describe("项目资产列表操作", () => {
     await wrapper.get('.git-changed-file-entry input[type="checkbox"]').setValue(true);
     await wrapper.get(".smart-commit-button").trigger("click");
     await flushPromises();
-    const order = [backend.stageGitRepositoryChanges, backend.fetchGitRepository, backend.generateCommitPlan, backend.commitGitPlanGroup, backend.smartSyncGitRepository, backend.pushGitRepository].map((mock) => mock.mock.invocationCallOrder[0]);
+    await wrapper.get(".confirm-sync").trigger("click");
+    await flushPromises();
+    const order = [backend.stageGitRepositoryChanges, backend.generateCommitPlan, backend.commitGitPlanGroup, backend.fetchGitRepository, backend.smartSyncGitRepository, backend.pushGitRepository].map((mock) => mock.mock.invocationCallOrder[0]);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(backend.stageGitRepositoryChanges).toHaveBeenCalledExactlyOnceWith(projectPath, ["src/a.ts"]);
     expect(backend.pushGitRepository).toHaveBeenCalledExactlyOnceWith(projectPath, "merged:merged-tree");
@@ -525,6 +671,8 @@ describe("项目资产列表操作", () => {
     expect(wrapper.text()).not.toContain("请先使用 AI 生成按功能关联的提交分组。");
     await wrapper.get('.git-changed-file-entry input[type="checkbox"]').setValue(true);
     await wrapper.get(".smart-commit-button").trigger("click");
+    await flushPromises();
+    await wrapper.get(".confirm-sync").trigger("click");
     await flushPromises();
     expect(backend.generateCommitPlan).toHaveBeenCalledTimes(1);
     expect(backend.commitGitPlanGroup).toHaveBeenCalledTimes(1);
@@ -562,6 +710,8 @@ describe("项目资产列表操作", () => {
     if (mode === "smart") {
       await wrapper.get('.git-changed-file-entry input[type="checkbox"]').setValue(true);
       await wrapper.get(".smart-commit-button").trigger("click");
+      await flushPromises();
+      await wrapper.get(".confirm-sync").trigger("click");
     } else {
       await wrapper.get('textarea[aria-label="手动提交信息"]').setValue("chore(config): 更新环境配置");
       await wrapper.get(".manual-commit-editor .button.primary").trigger("click");
@@ -585,11 +735,22 @@ describe("项目资产列表操作", () => {
     await wrapper.get('.git-changed-file-entry input[type="checkbox"]').setValue(true);
     await wrapper.get(".smart-commit-button").trigger("click");
     await flushPromises();
+    if (phase !== "generate") {
+      await wrapper.get(".confirm-sync").trigger("click");
+      await flushPromises();
+    }
     expect(backend.commitGitPlanGroup).toHaveBeenCalledTimes(phase === "generate" ? 0 : 1);
     expect(backend.smartSyncGitRepository).toHaveBeenCalledTimes(phase === "generate" || phase === "commit" ? 0 : 1);
     expect(backend.pushGitRepository).toHaveBeenCalledTimes(phase === "push" ? 1 : 0);
     expect(wrapper.get(".smart-commit-progress").classes()).toContain("failed");
     expect(wrapper.get(".drawer-git-feedback").text()).toContain("校验失败");
-    if (phase === "push") expect(wrapper.find(".post-commit-guide").exists()).toBe(true);
+    if (phase === "push") {
+      expect(wrapper.find(".post-commit-guide").exists()).toBe(true);
+      await wrapper.get(".post-commit-guide .button.primary").trigger("click");
+      await flushPromises();
+      expect(backend.pushGitRepository).toHaveBeenCalledTimes(2);
+      expect(backend.commitGitPlanGroup).toHaveBeenCalledTimes(1);
+      expect(backend.smartSyncGitRepository).toHaveBeenCalledTimes(1);
+    }
   });
 });

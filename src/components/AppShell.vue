@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch, watchEffect } from "vue";
+import { computed, provide, onBeforeUnmount, onMounted, ref, watch, watchEffect } from "vue";
+import { developmentIssues, syncTarget } from "../utils/developmentIssues";
+import OperationNotice from "./OperationNotice.vue";
 import { RouterLink, RouterView, useRouter } from "vue-router";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -169,9 +171,10 @@ const railIssues = computed(() => {
   for (const job of allTestCaseGenerations.value.filter(item => item.status === "failed").slice(0,3)) issues.push({ id:`test-case:${job.id}`, title:`${job.menuName} 专属用例生成失败`, detail:job.errorMessage || "请检查 Codex CLI 状态", tone:"danger", to:{ path:"/testing", query:{ project:job.projectPath } } });
   for (const job of [...allTapdJobs.value].filter(item => item.status === "failed").sort((left,right) => right.updatedAt.localeCompare(left.updatedAt)).slice(0,3)) issues.push({ id:`tapd:${job.id}`, title:`TAPD 缺陷 ${job.itemKey} 处理失败`, detail:job.errorMessage || "可进入自动处理查看日志", tone:"danger", to:"/tapd-automation" });
   if (emailStatus.value.state === "error") issues.push({ id:"email", title:"邮件通知异常", detail:emailStatus.value.lastError || "请检查邮箱配置", tone:"warning", to:"/settings" });
-  for (const task of backgroundTasks.value) if (task.errorMessage) issues.push({ id:`background:${task.id}`, title:`${task.name}异常`, detail:task.errorMessage, tone:"warning", to:"/settings" });
+  for (const task of backgroundTasks.value) if (task.errorMessage) issues.push({ id:`background:${task.id}`, title:`${task.name}异常`, detail:task.errorMessage, tone:"warning", to:syncTarget(task.id) });
   return issues.sort((left,right) => Number(right.tone === "danger")-Number(left.tone === "danger"));
 });
+provide(developmentIssues,railIssues);
 const recentActivities = computed(() => {
   const activities:Array<{ id:string; title:string; detail:string; at:string; to:string | { path:string; query:Record<string,string> }; tone:"success"|"warning"|"primary" }> = [];
   for (const item of notifications.value.slice(0,8)) activities.push({ id:`notice:${item.id}`, title:item.title.replace(/^Codex 任务已完成：/,""), detail:item.kind === "tapd_item" ? "TAPD 消息" : item.kind === "jenkins_publish" ? "Jenkins 发布" : "Codex 完成", at:item.createdAt, to:item.route || "/inbox", tone:item.kind === "jenkins_publish" && item.title.includes("失败") ? "warning" : "success" });
@@ -664,6 +667,16 @@ async function refreshLocalData() {
   finally { refreshing.value=false; }
 }
 onMounted(() => {
+  // 隔离审查只载入临时库，不能注册系统快捷键、发通知或启动外部服务同步。
+  window.addEventListener("open-workbench-search", openSearch);
+  if ("__ASTRION_ISOLATED__" in window) {
+    startupLoading.value=false;
+    void store.hydrate();
+    void loadBackgroundDiagnostics();
+    void loadProjectOptions();
+    void loadSidebarWorktime();
+    return;
+  }
   resetCockpitIdle();
   void initializeStartup();
   void initializeQuickCaptureShortcut();
@@ -691,7 +704,6 @@ onMounted(() => {
   window.addEventListener("touchstart",handleCockpitActivity,{capture:true,passive:true});
   document.addEventListener("visibilitychange",handleCockpitVisibilityChange);
   window.addEventListener(cockpitIdleSettingsChangedEvent,applyCockpitIdleSettings);
-  window.addEventListener("open-workbench-search", openSearch);
   window.addEventListener("open-workbench-notification", openNotificationFromPage);
   window.addEventListener("open-quick-capture", openQuickCaptureFromPage);
   window.addEventListener("tapd-items-synced", refreshNotificationsFromTapd);
@@ -791,7 +803,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <main class="page-area">
-      <p v-if="refreshError || store.loadError" class="scan-message error" role="alert">{{ refreshError || store.loadError }}</p>
+      <OperationNotice :error="refreshError || store.loadError" :retry="refreshLocalData" :busy="refreshing" retry-label="重试刷新" @update:error="refreshError=''" />
       <RouterView @new-task="editorOpen = true" />
       <Transition name="page-loader">
         <div v-if="pageLoading && !startupLoading" class="workbench-page-loader" role="status" aria-live="polite">

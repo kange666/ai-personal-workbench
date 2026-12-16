@@ -841,6 +841,45 @@ pub fn project_profiles(connection: &Connection) -> Result<Vec<ProjectProfile>, 
         .map_err(|error| error.to_string())
 }
 
+// 每个本地查询使用同一份项目映射快照，按原值缓存，避免逐条重新查询别名表。
+pub(crate) fn register_project_lookup(db: &Connection) -> Result<(), String> {
+    register_lookup(db, "workspace_project", ProjectIdentityMap::canonical_name)
+}
+
+pub(crate) fn register_project_key(db: &Connection) -> Result<(), String> {
+    register_lookup(db, "workspace_identity", ProjectIdentityMap::identity_key)
+}
+
+fn register_lookup(
+    db: &Connection,
+    function: &str,
+    resolve: fn(&ProjectIdentityMap, &str, &str) -> String,
+) -> Result<(), String> {
+    let names = ProjectIdentityMap::load(db)?;
+    let cache = std::sync::Mutex::new(std::collections::HashMap::<(String, String), String>::new());
+    use rusqlite::functions::FunctionFlags;
+    db.create_scalar_function(
+        function,
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        move |ctx| {
+            let raw = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+            let source = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+            let key = (raw, source);
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(value) = cache.get(&key) {
+                return Ok(value.clone());
+            }
+            let name = resolve(&names, &key.0, &key.1);
+            cache.insert(key, name.clone());
+            Ok(name)
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn canonical_project_name(
     connection: &Connection,
     raw_project: &str,

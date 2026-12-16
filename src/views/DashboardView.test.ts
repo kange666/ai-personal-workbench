@@ -15,6 +15,7 @@ const sampleTests = Array.from({ length: 5 }, (_, index) => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
+  localStorage.clear();
   vi.mocked(backend.isTauriRuntime).mockReturnValue(true);
   vi.mocked(backend.getTokenTrend).mockResolvedValue([]);
   vi.mocked(backend.getDailyActivity).mockResolvedValue([]);
@@ -36,6 +37,41 @@ async function render(tests: backend.TestRun[]) {
   await flushPromises();
   return router;
 }
+
+describe("首页布局",()=>{
+  it("卡片可排序、隐藏并记住设置，隐藏后不再读取无关数据",async()=>{
+    await render(sampleTests);
+    await wrapper.get(".edit-dashboard").trigger("click");
+    await wrapper.get('[data-block="priorities"] button').trigger("click");
+    await wrapper.get('[data-block="tests"] input').setValue(false);
+    await wrapper.get('[data-block="metrics"] input').setValue(false);
+    await wrapper.get(".layout-editor footer .primary").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".dashboard-layout").element.firstElementChild?.className).toContain("dashboard-actions");
+    expect(wrapper.find(".risk-panel").exists()).toBe(false);
+    wrapper.unmount();
+    vi.clearAllMocks();
+    await render(sampleTests);
+    expect(wrapper.find(".risk-panel").exists()).toBe(false);
+    expect(backend.listTestRuns).not.toHaveBeenCalled();
+    expect(backend.getTokenTrend).not.toHaveBeenCalled();
+    expect(backend.getWorkSummary).toHaveBeenCalledTimes(2);
+    expect(backend.getDailyActivity).toHaveBeenCalledWith(expect.any(String),expect.any(String),undefined,false);
+  });
+  it("项目日报不能代替全局日报，未完成测试不会显示为失败",async()=>{
+    const date=new Date().toLocaleDateString("sv-SE");
+    const daily={reportType:"daily",periodStart:date,periodEnd:date,title:"日报",status:"draft",updatedAt:date};
+    vi.mocked(backend.listReports).mockResolvedValue([
+      {...daily,id:"project",project:"示例",contentMarkdown:"## 项目工作总结\n- 仅项目"},
+      {...daily,id:"global",project:"",contentMarkdown:"## 项目工作总结\n- 全局内容"},
+    ] as backend.ReportRecord[]);
+    await render([{...sampleTests[0],status:"running"}]);
+    expect(wrapper.get(".history-panel").text()).toContain("全局内容");
+    expect(wrapper.get(".history-panel").text()).not.toContain("仅项目");
+    expect(wrapper.get(".risk-panel").text()).toContain("运行中");
+    expect(backend.listReports).toHaveBeenCalledWith({dashboardDate:date});
+  });
+});
 
 describe("首页最近测试卡片", () => {
   it("活动与生活状态均成功时只显示一条成功时间，状态失败仍可独立重试", async () => {

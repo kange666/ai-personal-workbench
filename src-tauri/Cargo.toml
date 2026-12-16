@@ -1,6 +1,6 @@
 [package]
 name = "ai-personal-workbench"
-version = "2.1.0"
+version = "3.0.0"
 description = "星枢 ASTRION 本地桌面程序"
 authors = ["Local User"]
 edition = "2021"
@@ -18,7 +18,7 @@ serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 chrono = { version = "0.4", features = ["serde"] }
 fontdue = { version = "0.9.4", default-features = false, features = ["std"] }
-rusqlite = { version = "0.38", features = ["bundled", "backup"] }
+rusqlite = { version = "0.38", features = ["bundled", "backup", "functions"] }
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }

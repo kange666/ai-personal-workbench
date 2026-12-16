@@ -123,7 +123,7 @@ async function loadCockpitData(refreshHeat = false) {
     periodRequest,
     heatRequest,
     getWorkSummary(range.start, range.end, false),
-    listReports(),
+    listReports({metadataOnly:true}),
     listWorkSessions(todayIso.value, todayIso.value, false),
   ]);
   if (!componentActive || requestSequence !== loadSequence) return;

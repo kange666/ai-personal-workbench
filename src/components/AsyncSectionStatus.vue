@@ -1,15 +1,24 @@
 <script setup lang="ts">
 import type { AsyncSectionState } from "../composables/useAsyncSection";
-defineProps<{ state: AsyncSectionState }>();
+import {ref,watch} from "vue";
+import {copyReason,publicError} from "../utils/feedback";
+const props=defineProps<{ state: AsyncSectionState }>();
+const copied=ref("");
+const dismissed=ref(false);
+watch(()=>props.state.error,()=>{copied.value="";dismissed.value=false;});
 defineEmits<{ retry: [] }>();
 function time(value: string) { return new Date(value).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
 </script>
 <template>
-  <div class="async-section-status" :class="{ error: Boolean(state.error) }" :role="state.error ? 'alert' : 'status'" @click.stop>
+  <div v-if="!state.error || !dismissed" class="async-section-status" :class="{ error: Boolean(state.error) }" :role="state.error ? 'alert' : 'status'" @click.stop>
     <span v-if="state.loading">{{ state.updatedAt ? '正在更新，当前保留上次数据…' : '正在读取…' }}</span>
-    <span v-else-if="state.error">{{ state.error }}</span>
+    <span v-else-if="state.error && !dismissed">{{ publicError(state.error) }}</span>
     <small v-if="state.updatedAt">上次成功 {{ time(state.updatedAt) }}</small>
-    <button v-if="state.error" class="button secondary small" :disabled="state.loading" @click.stop="$emit('retry')">重试</button>
+    <button v-if="state.error && !dismissed" class="button secondary small" :disabled="state.loading" @click.stop="$emit('retry')">重试</button>
+    <template v-if="state.error && !dismissed">
+      <button class="text-button" @click.stop="copyReason(state.error).then(value=>copied=value)">{{copied || '复制原因'}}</button>
+      <button class="text-button" @click.stop="dismissed=true">关闭</button>
+    </template>
   </div>
 </template>
 <style scoped>

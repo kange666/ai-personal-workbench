@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import OperationNotice from "../components/OperationNotice.vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { cancelTestRun, getTestCaseGeneration, getTestRun, isTauriRuntime, listFeatureParity, listTestCaseGenerations, listTestMenus, listTestProjects, listTestRuns, listTestScenarios, listTestSuites, listToolchains, listWeeklyAudits, preflightTest, readTestReport, recommendTestsFromGit, runWeeklyAudit, saveFeatureParityReview, scanToolchains, startTestCaseGeneration, startTestRun, syncFeatureParity, type FeatureParity, type RegressionEvidence, type StartTestOptions, type TestCaseGenerationJob, type TestMenu, type TestPreflight, type TestProject, type TestRecommendation, type TestRun, type TestScenario, type TestSuite, type TestMode, type ToolchainInventory, type WeeklyAudit } from "../services/backend";
 import { useWorkbenchStore } from "../stores/workbench";
 import { readTestingMenuCache, writeTestingMenuCache } from "../utils/testingCenterCache";
 import TestReportDialog from "../components/TestReportDialog.vue";
-import { getTestProject } from "../services/backend";
+import { getTestProject, syncDynamicTestMenus } from "../services/backend";
+import { confirmAction } from "../utils/confirm";
+import TestRecommendations from "../components/TestRecommendations.vue";
 
 const demoMenus: TestMenu[] = [
   { id: "project:safe-responsibility", project: "生产安全pc", projectPath: "F:/TB-project/scaq-client", projectKind: "vue", name: "安全责任", route: "/safetyManagement/safeResponsibility", sourcePath: "src/views/safe/safetyManagement/safeResponsibility/index.vue", caseId: "safe-responsibility", hasCaseFile: true, canCreateCaseFile: false, capabilities: { mock: true, realApi: true, sourceStyle: true, browserStyle: true }, tested: true, latestStatus: "failed", latestTime: "2026-08-24T14:21:18+08:00" },
@@ -56,6 +59,12 @@ const auditLoading = ref(false);
 const auditLoaded = ref(false);
 const loadingProjectName = ref("");
 let projectLoadSequence = 0;
+let routeSequence = 0;
+let reportSequence = 0;
+let scenarioSequence = 0;
+const menuSource = ref("");
+const loadingReport = ref(false);
+const recommendationError = ref("");
 const error = ref("");
 const message = ref("");
 const configuring = ref<TestMenu | null>(null);
@@ -193,23 +202,44 @@ function availableModes(menu: TestMenu): TestMode[] {
   return values;
 }
 async function loadScenarios() {
-  if (!configuring.value || !selectedProjectPath.value) return;
-  scenarioLoading.value = true; preflight.value = null;
+  const menu = configuring.value;
+  const path = selectedProjectPath.value;
+  const currentMode = mode.value;
+  const request = ++scenarioSequence;
+  if (!menu || !path) return;
+  const current = () => request === scenarioSequence && configuring.value === menu && selectedProjectPath.value === path;
+  scenarioLoading.value = true;
+  preflight.value = null;
+  confirmedRealWrite.value = false;
+  selectedScenarios.value = [];
+  scenarios.value = [];
   try {
-    if (mode.value === "real") {
-      testSuites.value = isTauriRuntime()
-        ? await listTestSuites(selectedProjectPath.value, configuring.value.id)
-        : [{id:"common-real",name:"公共通用用例",description:"所有真实接口页面都可以使用的只读检查。",kind:"common",readOnly:true}];
-      if (!testSuites.value.some(item => item.id === selectedTestSuiteId.value)) selectedTestSuiteId.value = "common-real";
+    if (!availableModes(menu).includes(currentMode)) {
+      error.value = "此项目没有可执行的测试运行器，请先检查项目配置。";
+      return;
+    }
+    if (currentMode === "real") {
+      const suites = isTauriRuntime()
+        ? await listTestSuites(path, menu.id)
+        : [{id:"common-real",name:"公共通用用例",description:"使用已授权的只读检查。",kind:"common",readOnly:true} as TestSuite];
+      if (!current()) return;
+      testSuites.value = suites;
+      if (!suites.some(item => item.id === selectedTestSuiteId.value)) selectedTestSuiteId.value = "common-real";
     } else {
       testSuites.value = [];
+      token.value = ""; account.value = "";
     }
-    scenarios.value = isTauriRuntime() ? await listTestScenarios(selectedProjectPath.value, configuring.value.id, mode.value, mode.value === "real" ? selectedTestSuiteId.value : undefined) : [{id:"scenario-1",title:"页面基础区域正常显示",description:"确认页面核心区域可以正常显示。",mode:mode.value,defaultSelected:true}];
-    selectedScenarios.value = scenarios.value.filter(item => item.defaultSelected).map(item => item.title);
-  } catch (cause) { scenarios.value = []; selectedScenarios.value = []; error.value = String(cause); }
-  finally { scenarioLoading.value = false; }
+    const items = isTauriRuntime()
+      ? await listTestScenarios(path, menu.id, currentMode, currentMode === "real" ? selectedTestSuiteId.value : undefined)
+      : [{id:"scenario-1",title:"页面基础区域正常显示",description:"确认页面核心区域可以正常显示。",mode:currentMode,defaultSelected:true}];
+    if (!current()) return;
+    scenarios.value = items;
+    selectedScenarios.value = items.filter(item => item.defaultSelected).map(item => item.title);
+    if (!items.length) error.value = "此测试类型没有可执行的场景，请检查项目运行器和测试配置。";
+  } catch (cause) { if (current()) error.value = String(cause); }
+  finally { if (request === scenarioSequence) scenarioLoading.value = false; }
 }
-async function openConfig(menu: TestMenu) {
+async function openConfig(menu: TestMenu, preferred?: TestMode) {
   configuring.value = menu;
   createCaseFile.value = false;
   selectedTestSuiteId.value = "common-real";
@@ -217,9 +247,10 @@ async function openConfig(menu: TestMenu) {
   if (caseGeneration.value?.menuId !== menu.id
     || normalizedProjectPath(caseGeneration.value.projectPath) !== normalizedProjectPath(selectedProjectPath.value)) caseGeneration.value = null;
   const values = availableModes(menu);
-  mode.value = menu.hasCaseFile && values.includes("mock") ? "mock" : "source-style";
+  mode.value = preferred && values.includes(preferred) ? preferred
+    : menu.hasCaseFile && values.includes("mock") ? "mock" : values.includes("source-style") ? "source-style" : values[0] || "source-style";
   account.value = ""; token.value = ""; useEnvironmentToken.value = true; confirmedRealWrite.value = false; error.value = ""; message.value = "";
-  const generationLookup = isTauriRuntime() ? listTestCaseGenerations() : Promise.resolve([] as TestCaseGenerationJob[]);
+  const generationLookup = isTauriRuntime() ? listTestCaseGenerations().catch(() => []) : Promise.resolve([] as TestCaseGenerationJob[]);
   await loadScenarios();
   try {
     const matching = (await generationLookup).find(job => job.menuId === menu.id
@@ -281,18 +312,39 @@ async function generateDedicatedCase() {
 async function openRecommendation(item:TestRecommendation) {
   const menu=menus.value.find(value=>value.id===item.menuId);
   if (!menu) return;
-  await openConfig(menu);
-  mode.value=item.recommendedMode;
-  await loadScenarios();
+  await openConfig(menu, item.recommendedMode);
 }
-async function refresh() {
+async function refresh(requestedProject = "") {
   if (!isTauriRuntime()) return;
+  const turn = ++projectLoadSequence;
   const availableProjects = await listTestProjects();
+  if (turn !== projectLoadSequence) return;
   projects.value = availableProjects;
-  const requestedProject = String(route.query.project || "");
   const restoredProject = availableProjects.find(item => normalizedProjectPath(item.path) === normalizedProjectPath(requestedProject || selectedProjectPath.value));
-  selectedProjectPath.value = restoredProject?.path || availableProjects[0]?.path || "";
+  selectedProjectPath.value = restoredProject?.path || (requestedProject ? "" : availableProjects[0]?.path || "");
   if (selectedProjectPath.value) await refreshSelectedProject();
+  else {
+    menus.value = []; runs.value = []; recommendations.value = [];
+    projectLoading.value = false; projectRefreshing.value = false; recommendationsLoading.value = false;
+    if (requestedProject) error.value = "项目资产中找不到指定测试项目，请核对路径或手动选择。";
+  }
+}
+
+async function requestDynamicMenus() {
+  const path = selectedProjectPath.value;
+  const source = menuSource.value;
+  if (!path || !source || loading.value) return;
+  if (!await confirmAction({ title: "读取真实项目菜单", tone:"warning", confirmText:"授权读取一次",
+    message: `仅向 ${source} 发送一次 GET 请求，使用 Windows 用户环境变量中的菜单凭据。请确认这是当前项目可信的服务地址。菜单仅缓存在本次工作台进程内。` })) return;
+  if (path !== selectedProjectPath.value || source !== menuSource.value) return;
+  loading.value = true; error.value = ""; message.value = "";
+  try {
+    const count = await syncDynamicTestMenus(path, source);
+    if (path !== selectedProjectPath.value) return;
+    await refreshSelectedProject();
+    message.value = `已读取 ${count} 个动态页面。`;
+  } catch (cause) { error.value = String(cause); }
+  finally { loading.value = false; }
 }
 
 async function manualRefresh() {
@@ -307,28 +359,28 @@ async function manualRefresh() {
 }
 
 async function refreshRecommendations(projectPath: string, sequence: number) {
-  recommendationsLoading.value = true;
+  recommendationsLoading.value = true; recommendationError.value = "";
   try {
     const nextRecommendations = await recommendTestsFromGit(projectPath);
     if (sequence === projectLoadSequence && selectedProjectPath.value === projectPath) {
       recommendations.value = nextRecommendations;
     }
   } catch (cause) {
-    if (sequence === projectLoadSequence) message.value = `测试列表已加载，但 Git 推荐读取失败：${String(cause)}`;
+    if (sequence === projectLoadSequence) recommendationError.value = "测试列表已加载，Git 推荐读取失败。" + String(cause);
   } finally {
     if (sequence === projectLoadSequence) recommendationsLoading.value = false;
   }
 }
 
 async function refreshSelectedProject() {
-  if (!isTauriRuntime() || !selectedProjectPath.value || projectLoading.value || projectRefreshing.value) return;
+  if (!isTauriRuntime() || !selectedProjectPath.value) return;
   const projectPath = selectedProjectPath.value;
   const sequence = ++projectLoadSequence;
   const cachedMenus = cachedProjectMenus(projectPath);
   loadingProjectName.value = projects.value.find(item => item.path === projectPath)?.name || "所选项目";
   projectLoading.value = !cachedMenus.length;
   projectRefreshing.value = Boolean(cachedMenus.length);
-  error.value = ""; message.value = "";
+  error.value = ""; message.value = ""; recommendationError.value = ""; menuSource.value = "";
   menus.value = cachedMenus;
   runs.value = [];
   recommendations.value = [];
@@ -336,18 +388,19 @@ async function refreshSelectedProject() {
   try {
     const [nextMenus, nextRuns, projectDetail] = await Promise.all([
       listTestMenus(projectPath),
-      listTestRuns(undefined, projectPath),
+      listTestRuns(undefined, projectPath, false, true),
       getTestProject(projectPath),
     ]);
     if (sequence !== projectLoadSequence || selectedProjectPath.value !== projectPath) return;
     menus.value = nextMenus;
     runs.value = nextRuns;
     projects.value = projects.value.map(item => normalizedProjectPath(item.path) === normalizedProjectPath(projectPath) ? { ...projectDetail, path: item.path } : item);
+    menuSource.value = projectDetail.menuSources?.[0] || "";
     cacheProjectMenus(projectPath, nextMenus);
     selectedRecommendations.value = [];
     void refreshRecommendations(projectPath, sequence);
   } catch (cause) {
-    error.value = cachedMenus.length ? `实时刷新失败，当前显示最近缓存：${String(cause)}` : String(cause);
+    if (sequence === projectLoadSequence) error.value = cachedMenus.length ? "实时刷新失败，当前显示最近缓存。" + String(cause) : String(cause);
   }
   finally {
     if (sequence === projectLoadSequence) {
@@ -412,13 +465,27 @@ async function saveParity(feature: FeatureParity) {
   finally { loading.value = false; }
 }
 async function runTest() {
-  if (!configuring.value || loading.value || testRunning.value) return;
+  if (!configuring.value || loading.value || testRunning.value || batchRunning.value || scenarioLoading.value || !selectedScenarios.value.length) return;
+  if (normalizedProjectPath(configuring.value.projectPath) !== normalizedProjectPath(selectedProjectPath.value)) {
+    error.value = "测试项目已变化，请重新选择页面。";
+    return;
+  }
   testRunning.value = true; cancellingTest.value = false; error.value = ""; message.value = "";
-  const options: StartTestOptions = { projectPath: selectedProjectPath.value, menuId: configuring.value.id, mode: mode.value, selectedScenarios: [...selectedScenarios.value], testSuiteId: mode.value === "real" ? selectedTestSuiteId.value : undefined, createCaseFile: mode.value === "real" ? false : createCaseFile.value, confirmedRealWrite: selectedTestSuite.value?.readOnly ? false : confirmedRealWrite.value, account: account.value.trim() || undefined, token: token.value || undefined, useEnvironmentToken: useEnvironmentToken.value };
+  const options: StartTestOptions = {
+    projectPath: selectedProjectPath.value, menuId: configuring.value.id, mode: mode.value,
+    selectedScenarios: [...selectedScenarios.value],
+    createCaseFile: mode.value !== "real" && createCaseFile.value,
+    ...(mode.value === "real" ? {
+      testSuiteId: selectedTestSuiteId.value,
+      confirmedRealWrite: !selectedTestSuite.value?.readOnly && confirmedRealWrite.value,
+      account: account.value.trim() || undefined, token: token.value || undefined, useEnvironmentToken: useEnvironmentToken.value,
+    } : {useEnvironmentToken:false}),
+  };
   token.value = "";
   try {
     if (!isTauriRuntime()) throw new Error("浏览器预览只能查看界面，请在桌面开发版中运行测试。");
     preflight.value = await preflightTest(options);
+    if (options.projectPath !== selectedProjectPath.value || !testingViewMounted) return;
     const queued = await startTestRun(options);
     activeRunningRun.value = queued;
     configuring.value = null;
@@ -428,9 +495,10 @@ async function runTest() {
     activeReportRun.value = run;
     reportTitle.value = `${run.menuName} · ${modeLabel(run.mode)}`;
     reportContent.value = run.reportMarkdown;
-    message.value = run.status === "passed" ? "测试已完成并通过，报告已保存。" : run.status === "blocked" ? "测试未启动：执行前环境检查未通过。" : "测试已完成但未通过，请查看问题场景。";
+    const resultMessage = run.status === "passed" ? "测试已完成并通过，报告已保存。" : run.status === "blocked" ? "执行前环境检查未通过，测试未启动。" : "测试未通过，请查看问题场景。";
     activeRunningRun.value = null;
     await refreshSelectedProject();
+    message.value = resultMessage;
     await store.hydrate();
   } catch (cause) { error.value = String(cause); }
   finally { testRunning.value = false; cancellingTest.value = false; window.dispatchEvent(new CustomEvent("workbench-active-operations-changed")); }
@@ -449,25 +517,35 @@ async function cancelCurrentTest() {
   }
 }
 async function openReport(menu: TestMenu) {
+  const run = runs.value.find(item => item.menuId === menu.id);
+  if (run) return openRun(run);
+  const turn = ++reportSequence;
   error.value = "";
-  const run = runs.value.find((item) => item.menuId === menu.id && (item.scenarioResults.length || item.reportMarkdown.trim() || item.errorMessage.trim()));
   try {
-    reportTitle.value = `${menu.name} · 最近测试报告`;
-    activeReportRun.value = run || null;
-    if (run?.reportMarkdown.trim()) reportContent.value = run.reportMarkdown;
-    else if (run?.sourceReportPath?.toLowerCase().endsWith(".md") && isTauriRuntime()) reportContent.value = await readTestReport(run.sourceReportPath);
-    else if (run) reportContent.value = run.errorMessage || "该次测试没有生成文字报告，请查看结构化执行结果。";
-    else if (menu.latestReportPath?.toLowerCase().endsWith(".md") && isTauriRuntime()) reportContent.value = await readTestReport(menu.latestReportPath);
-    else reportContent.value = "当前菜单还没有可查看的测试报告。";
-  } catch (cause) { error.value = String(cause); }
+    const text = menu.latestReportPath?.toLowerCase().endsWith(".md") && isTauriRuntime()
+      ? await readTestReport(menu.latestReportPath)
+      : "当前菜单还没有可查看的测试报告。";
+    if (turn !== reportSequence) return;
+    reportTitle.value = menu.name + " · 最近测试报告";
+    activeReportRun.value = null; reportContent.value = text;
+  } catch (cause) { if (turn === reportSequence) error.value = String(cause); }
 }
-
-function openRun(run: TestRun) {
-  activeReportRun.value = run;
-  reportTitle.value = `${run.menuName} · ${modeLabel(run.mode)}`;
-  reportContent.value = run.reportMarkdown || run.errorMessage || "该次测试没有可显示的报告内容。";
+async function openRun(summary: TestRun, loaded = false) {
+  const turn = ++reportSequence;
+  const project = selectedProjectPath.value;
+  loadingReport.value = true;
+  try {
+    const run = loaded || !isTauriRuntime() ? summary : await getTestRun(summary.id);
+    const body = run.reportMarkdown || (run.sourceReportPath?.toLowerCase().endsWith(".md") && isTauriRuntime()
+      ? await readTestReport(run.sourceReportPath).catch(() => "") : "");
+    if (project !== selectedProjectPath.value || turn !== reportSequence) return;
+    activeReportRun.value = run;
+    reportTitle.value = run.menuName + " · " + modeLabel(run.mode);
+    reportContent.value = body || run.errorMessage || "该次测试没有可显示的报告内容。";
+  } catch (cause) { if (turn === reportSequence) error.value = String(cause); }
+  finally { if (turn === reportSequence) loadingReport.value = false; }
 }
-function closeReport() { reportContent.value=""; activeReportRun.value=null; }
+function closeReport() { reportSequence++; loadingReport.value = false; reportContent.value=""; activeReportRun.value=null; }
 
 function toggleAllScenarios(checked: boolean) {
   selectedScenarios.value = checked ? scenarios.value.map(item => item.title) : [];
@@ -475,34 +553,58 @@ function toggleAllScenarios(checked: boolean) {
 function onToggleAllScenarios(event: Event) { toggleAllScenarios((event.target as HTMLInputElement).checked); }
 
 async function runRecommendedBatch() {
-  if (batchRunning.value || !selectedRecommendations.value.length) return;
+  if (batchRunning.value || testRunning.value || !selectedRecommendations.value.length || !isTauriRuntime()) return;
+  const path = selectedProjectPath.value;
+  const plan = recommendations.value.filter(item => selectedRecommendations.value.includes(item.menuId));
   batchRunning.value = true; error.value = ""; message.value = "";
-  let completed = 0; let failed = 0;
+  let completed = 0;
+  const issues: string[] = [];
   try {
-    for (const menuId of selectedRecommendations.value) {
-      const recommendation = recommendations.value.find(item => item.menuId === menuId);
-      const menu = menus.value.find(item => item.id === menuId);
-      if (!recommendation || !menu || !menu.hasCaseFile) { failed += 1; continue; }
-      const suiteId = recommendation.recommendedMode === "real" ? "common-real" : undefined;
-      const available = await listTestScenarios(selectedProjectPath.value, menuId, recommendation.recommendedMode, suiteId);
-      const queued = await startTestRun({ projectPath:selectedProjectPath.value, menuId, mode:recommendation.recommendedMode, selectedScenarios:available.map(item=>item.title), testSuiteId:suiteId, useEnvironmentToken:true });
+    for (const item of plan) {
+      if (!testingViewMounted || path !== selectedProjectPath.value) return;
+      const menu = menus.value.find(menu => menu.id === item.menuId);
+      if (!menu || normalizedProjectPath(item.projectPath) !== normalizedProjectPath(path)
+          || !item.executable || !["mock","source-style"].includes(item.recommendedMode)
+          || (item.recommendedMode === "mock" && (!menu.hasCaseFile || !menu.capabilities.mock))) {
+        issues.push(item.menuName + " 未执行，请单独核对运行条件"); continue;
+      }
+      const available = await listTestScenarios(path, item.menuId, item.recommendedMode);
+      const titles = available.map(entry => entry.title);
+      if (!titles.length || titles.length !== item.scenarios.length || item.scenarios.some(title => !titles.includes(title))) {
+        issues.push(item.menuName + " 场景已变化，请重新核对"); continue;
+      }
+      if (!testingViewMounted || path !== selectedProjectPath.value) return;
+      const queued = await startTestRun({
+        projectPath:path, menuId:item.menuId, mode:item.recommendedMode, selectedScenarios:titles,
+        createCaseFile:false, confirmedRealWrite:false, useEnvironmentToken:false,
+      });
       const run = await waitForTestCompletion(queued);
-      completed += 1; if (run.status !== "passed") failed += 1;
-      activeReportRun.value = run; reportTitle.value = `${run.menuName} · ${modeLabel(run.mode)}`; reportContent.value = run.reportMarkdown;
+      if (["passed","failed"].includes(run.status)) completed++;
+      if (run.status !== "passed") issues.push(run.menuName + " " + (run.status === "failed" ? "未通过" : "未完成"));
+      if (testingViewMounted && path === selectedProjectPath.value) await openRun(run, true);
     }
-    message.value = `推荐测试完成：执行 ${completed} 项，${failed} 项需要处理或未能执行。`;
-    await refreshSelectedProject();
+    if (path === selectedProjectPath.value && testingViewMounted) {
+      await refreshSelectedProject();
+      if (issues.length) error.value = [error.value, ...issues].filter(Boolean).join("。");
+      message.value = `推荐测试已执行 ${completed} 项，${issues.length} 项需要处理。`;
+    }
   } catch (cause) { error.value = String(cause); }
-  finally { batchRunning.value = false; }
+  finally { activeRunningRun.value = null; batchRunning.value = false; }
 }
 
-watch(mode, () => { if (configuring.value) void loadScenarios(); });
+watch(configuring, menu => {
+  if (!menu) {
+    scenarioSequence++; scenarioLoading.value = false;
+    token.value = ""; account.value = ""; confirmedRealWrite.value = false;
+  }
+});
 watch(createCaseFile, (enabled) => {
-  if (!configuring.value || !enabled) return;
+  if (!configuring.value) return;
   const values = availableModes(configuring.value);
-  if (!values.includes(mode.value)) mode.value = values[0] || "source-style";
+  if (!values.includes(mode.value)) { mode.value = values[0] || "source-style"; void loadScenarios(); }
 });
 watch(selectedProjectPath, (value) => {
+  closeReport(); configuring.value = null;
   if (!value) return;
   try { window.localStorage.setItem(selectedProjectStorageKey, value); }
   catch { /* WebView 禁用本地存储时不阻断测试中心。 */ }
@@ -512,23 +614,35 @@ watch(activeSection, (section) => {
   if (section === "audit" && !auditLoaded.value) void loadAuditData();
 });
 
-onMounted(async () => {
+async function followRoute() {
+  const turn = ++routeSequence;
+  const runId = String(route.query.run || "");
+  const date = String(route.query.date || "");
+  const project = String(route.query.project || "");
   loading.value = true;
+  closeReport(); configuring.value = null;
   try {
-    await refresh();
-    const runId = String(route.query.run || "");
-    const date = String(route.query.date || "");
-    const matched = runs.value.find((item) => item.id === runId || (!runId && date && localDate(item.startedAt) === date));
-    if (matched) openRun(matched);
-  } catch (cause) { error.value = String(cause); }
-  finally { loading.value = false; }
-});
-onBeforeUnmount(() => { testingViewMounted = false; });
+    const target = runId && isTauriRuntime() ? await getTestRun(runId) : null;
+    if (turn !== routeSequence) return;
+    await refresh(project || target?.projectPath || "");
+    if (turn !== routeSequence) return;
+    if (target) await openRun(target,true);
+    else if (date) {
+      const matched = runs.value.find(item => localDate(item.startedAt) === date);
+      if (matched) await openRun(matched);
+      else error.value ||= "当前项目在指定日期没有可查看的测试记录。";
+    }
+  } catch (cause) { if (turn === routeSequence) error.value = String(cause); }
+  finally { if (turn === routeSequence) loading.value = false; }
+}
+watch(() => route.fullPath, () => { if (route.path === "/testing") void followRoute(); });
+onMounted(followRoute);
+onBeforeUnmount(() => { testingViewMounted = false; projectLoadSequence++; routeSequence++; reportSequence++; scenarioSequence++; });
 </script>
 
 <template>
   <div class="view testing-view">
-    <header class="page-header testing-page-header"><div><div class="testing-title-row"><h1>测试中心</h1><select v-model="selectedProjectPath" :disabled="loading || projectLoading || projectRefreshing" @change="refreshSelectedProject"><option v-if="!projects.length" value="">项目资产中暂无项目</option><option v-for="item in projects" :key="item.path" :value="item.path">{{ item.name }} · {{ item.projectKind }}</option></select></div><p>按项目记录静态、接口与浏览器测试证据</p></div><div><button class="button secondary" :disabled="loading || projectLoading || projectRefreshing" @click="manualRefresh">↻ 刷新项目、矩阵与报告</button></div></header>
+    <header class="page-header testing-page-header"><div><div class="testing-title-row"><h1>测试中心</h1><select v-model="selectedProjectPath" :disabled="loading || projectLoading || projectRefreshing || batchRunning || testRunning" @change="refreshSelectedProject"><option v-if="projects.length && !selectedProjectPath" value="">请选择测试项目</option><option v-if="!projects.length" value="">项目资产中暂无项目</option><option v-for="item in projects" :key="item.path" :value="item.path">{{ item.name }} · {{ item.projectKind }}</option></select></div><p>按项目记录静态、接口与浏览器测试证据</p></div><div><button class="button secondary" :disabled="loading || projectLoading || projectRefreshing || batchRunning || testRunning" @click="manualRefresh">↻ 刷新项目、矩阵与报告</button></div></header>
     <div v-if="projectLoading" class="project-switch-loading" role="status" aria-live="polite">
       <div class="project-switch-loading-card">
         <i class="project-switch-spinner"></i>
@@ -537,15 +651,28 @@ onBeforeUnmount(() => { testingViewMounted = false; });
       </div>
     </div>
     <div v-if="projectRefreshing" class="project-background-refresh" role="status"><i></i>已显示缓存，正在后台校验最新菜单和报告…</div>
-    <div v-if="error || message" class="scan-message" :class="{ error: Boolean(error) }">{{ error || message }}</div>
+    <OperationNotice v-model:error="error" v-model:message="message" :retry="() => refresh(selectedProjectPath)" :busy="loading || projectRefreshing" />
+    <div v-if="loadingReport" class="deferred-inline-loading" role="status">正在读取完整测试报告…</div>
+    <div v-if="recommendationError" class="scan-message error">{{ recommendationError }}
+      <button type="button" class="text-button" @click="refreshRecommendations(selectedProjectPath,projectLoadSequence)">重试推荐</button>
+    </div>
+    <div v-if="activeSection==='menus' && selectedProject?.menuSources?.length" class="panel dynamic-menu">
+      <span>动态菜单 · {{ selectedProject.dynamicMenuCount || 0 }} 页</span>
+      <select v-model="menuSource" aria-label="选择菜单地址" :disabled="loading">
+        <option v-for="url in selectedProject.menuSources" :value="url" :key="url">{{ url }}</option>
+      </select>
+      <button class="button secondary small" :disabled="loading || projectRefreshing || testRunning || batchRunning" @click="requestDynamicMenus">读取真实菜单…</button>
+    </div>
     <div class="testing-tabs"><button :class="{active:activeSection==='menus'}" @click="activeSection='menus'">功能 / 页面测试</button><button :class="{active:activeSection==='history'}" @click="activeSection='history'">测试历史</button><button :class="{active:activeSection==='parity'}" @click="activeSection='parity'">PC / APP 对照矩阵</button><button :class="{active:activeSection==='audit'}" @click="activeSection='audit'">系统周检与工具链</button></div>
     <section v-if="activeSection==='menus'" class="metric-grid testing-metrics testing-metrics-v2"><article class="clickable-card" @click="statusFilter='all'"><span>功能 / 页面</span><b>{{ stats.total }}</b><p>点击查看全部</p></article><article class="clickable-card" @click="statusFilter='tested'"><span>已有报告</span><b>{{ stats.tested }}</b><p>点击筛选已测试</p></article><article class="clickable-card" @click="statusFilter='passed'"><span>最近通过</span><b>{{ stats.passed }}</b><p class="success-text">● 点击筛选</p></article><article class="clickable-card" @click="statusFilter='failed'"><span>最近未通过</span><b>{{ stats.failed }}</b><p :class="stats.failed ? 'warning-text' : ''">● 点击筛选</p></article><article class="clickable-card" @click="statusFilter='blocked'"><span>环境 / 执行问题</span><b>{{ stats.blocked }}</b><p :class="stats.blocked ? 'warning-text' : ''">● 点击筛选</p></article></section>
-    <section v-if="activeSection==='menus' && recommendations.length" class="panel test-recommendations"><header><div><b title="只推荐与当前项目页面源码直接关联的测试，可多选顺序执行">根据 Git 变更推荐测试</b></div><div class="recommendation-actions"><span>{{ recommendations.length }} 项</span><button class="button primary small" :disabled="batchRunning || !selectedRecommendations.length" @click="runRecommendedBatch">{{ batchRunning ? '执行中…' : `执行已选 ${selectedRecommendations.length} 项` }}</button></div></header><div><article v-for="item in recommendations.slice(0,8)" :key="item.menuId"><input v-model="selectedRecommendations" type="checkbox" :value="item.menuId"><span class="project-badge">{{ item.project }}</span><div><b>{{ item.menuName }}</b><small>{{ item.reason }} · {{ item.changedFiles.slice(0,2).join('、') }}</small></div><button class="button secondary small" @click="openRecommendation(item)">配置</button></article></div></section>
+    <TestRecommendations v-if="activeSection==='menus' && recommendations.length" v-model="selectedRecommendations"
+      :items="recommendations" :busy="loading || testRunning || batchRunning" :running="batchRunning"
+      @run="runRecommendedBatch" @configure="openRecommendation" />
     <div v-if="activeSection==='menus' && recommendationsLoading" class="deferred-inline-loading" role="status"><i></i>测试列表已可用，正在后台分析 Git 变更推荐…</div>
     <section v-if="activeSection==='menus'" class="panel testing-panel">
       <div class="testing-toolbar testing-toolbar-v2"><label>⌕<input v-model="query" placeholder="搜索功能名称、路由或源码路径"></label><select v-model="statusFilter"><option value="all">全部状态</option><option value="tested">已测试</option><option value="untested">未测试</option><option value="passed">最近通过</option><option value="failed">最近未通过</option><option value="blocked">环境 / 执行问题</option></select><select v-model="typeFilter"><option value="all">全部能力</option><option value="functional">已有功能用例</option><option value="style">页面 / 样式检查</option></select></div>
       <div class="testing-note"><b>当前项目</b><span>{{ selectedProject?.name || '尚未选择' }} · {{ selectedProjectPath || '请先在项目资产中扫描本地项目' }}。缺少菜单用例的页面可以在测试配置中勾选“添加测试文件”；不会覆盖同名文件。</span></div>
-      <div class="test-table-wrap"><table class="test-table"><thead><tr><th>配置</th><th>功能 / 页面</th><th>可用测试能力</th><th>最近结果</th><th>测试报告</th><th>操作</th></tr></thead><tbody><tr v-for="menu in filteredMenus" :key="menu.id"><td><span class="project-badge" :class="{app:menu.projectKind==='uni-app'}">{{ menu.hasCaseFile ? '已有用例' : '仅页面' }}</span></td><td><b>{{ menu.name }}</b><small>{{ menu.route }}</small><em>{{ menu.sourcePath }}</em></td><td><div class="capability-tags"><span v-if="menu.capabilities.mock">模拟接口</span><span v-if="menu.capabilities.realApi">真实接口</span><span v-if="menu.capabilities.sourceStyle">源码 / 样式</span><span v-if="menu.capabilities.browserStyle">浏览器样式</span><span v-if="!menu.hasCaseFile" class="muted">可选择添加测试配置</span></div></td><td><span class="test-status" :class="menu.latestStatus || 'untested'">{{ statusLabel(menu) }}</span><small>{{ formatTime(menu.latestTime) }}</small></td><td><button class="text-button" :disabled="!menu.tested" @click="openReport(menu)">{{ menu.tested ? '查看报告' : '暂无报告' }}</button></td><td><button class="button primary small" :disabled="loading || projectRefreshing" @click="openConfig(menu)">▶ 测试</button></td></tr></tbody></table><div v-if="!filteredMenus.length" class="empty-state"><b>没有符合条件的功能或页面</b><p>请调整状态、测试能力或关键词筛选；也可以先在项目资产中扫描项目。</p></div></div>
+      <div class="test-table-wrap"><table class="test-table"><thead><tr><th>配置</th><th>功能 / 页面</th><th>可用测试能力</th><th>最近结果</th><th>测试报告</th><th>操作</th></tr></thead><tbody><tr v-for="menu in filteredMenus" :key="menu.id"><td><span class="project-badge" :class="{app:menu.projectKind==='uni-app'}">{{ menu.hasCaseFile ? '已有用例' : '仅页面' }}</span></td><td><b>{{ menu.name }}</b><small>{{ menu.route }}</small><em>{{ menu.sourcePath }}</em></td><td><div class="capability-tags"><span v-if="menu.capabilities.mock">模拟接口</span><span v-if="menu.capabilities.realApi">真实接口</span><span v-if="menu.capabilities.sourceStyle">源码 / 样式</span><span v-if="menu.capabilities.browserStyle">浏览器样式</span><span v-if="!menu.hasCaseFile" class="muted">可选择添加测试配置</span></div></td><td><span class="test-status" :class="menu.latestStatus || 'untested'">{{ statusLabel(menu) }}</span><small>{{ formatTime(menu.latestTime) }}</small></td><td><button class="text-button" :disabled="!menu.tested" @click="openReport(menu)">{{ menu.tested ? '查看报告' : '暂无报告' }}</button></td><td><button class="button primary small" :disabled="loading || projectRefreshing || batchRunning || testRunning" @click="openConfig(menu)">▶ 测试</button></td></tr></tbody></table><div v-if="!filteredMenus.length && !loading && !projectLoading && !error" class="empty-state"><b>没有符合条件的功能或页面</b><p>请调整状态、测试能力或关键词筛选；也可以先在项目资产中扫描项目。</p></div></div>
     </section>
 
     <section v-else-if="activeSection==='history'" class="panel test-history-panel">
@@ -586,7 +713,7 @@ onBeforeUnmount(() => { testingViewMounted = false; });
         <header><div><h2>测试 {{ configuring.name }}</h2><p>{{ configuring.project }} · {{ configuring.route }}</p></div><button class="icon-button" :disabled="loading" title="关闭弹框，后台任务会继续执行" @click="configuring = null">×</button></header>
         <div class="test-config-body" :class="{locked:testRunning}">
           <label v-if="!configuring.hasCaseFile && mode !== 'real'" class="case-create-option"><span><input v-model="createCaseFile" type="checkbox"><b>添加测试配置</b></span><small>生成页面源码检查配置；真实接口脚本请使用 Codex CLI</small></label>
-          <label>测试类型<select v-model="mode"><option v-for="value in availableModes(configuring)" :key="value" :value="value">{{ modeLabel(value) }}</option></select><small v-if="!configuring.hasCaseFile && !createCaseFile && mode !== 'real'">当前没有功能用例，可执行页面源码检查，或添加测试配置后使用项目已有运行器。</small></label>
+          <label>测试类型<select v-model="mode" @change="loadScenarios"><option v-for="value in availableModes(configuring)" :key="value" :value="value">{{ modeLabel(value) }}</option></select><small v-if="!configuring.hasCaseFile && !createCaseFile && mode !== 'real'">当前没有功能用例，可执行页面源码检查，或添加测试配置后使用项目已有运行器。</small></label>
           <section v-if="mode === 'real'" class="test-suite-selector">
             <header><div><b>真实接口测试用例</b><small>公共用例始终可用；专属用例只在 Codex 生成并校验成功后显示。</small></div></header>
             <label v-for="suite in testSuites" :key="suite.id" :class="{active:selectedTestSuiteId===suite.id}"><input v-model="selectedTestSuiteId" type="radio" :value="suite.id" @change="loadScenarios"><span><b>{{ suite.name }}<em>{{ suite.kind === 'common' ? '通用只读' : '业务专属' }}</em></b><small>{{ suite.description }}</small></span></label>
@@ -595,11 +722,12 @@ onBeforeUnmount(() => { testingViewMounted = false; });
           <section v-if="currentCaseGeneration && generatingDedicatedCase" class="case-generation-progress"><header><b><i></i>正在后台生成 {{ currentCaseGeneration.menuName }} 专属用例</b><span>{{ currentCaseGeneration.progressPercent }}%</span></header><div class="generation-progress-track"><i :style="{width:`${currentCaseGeneration.progressPercent}%`}"></i></div><p>{{ currentCaseGeneration.progressMessage }}</p><small>生成后执行 Playwright 场景收集校验</small></section>
           <section v-else-if="currentCaseGeneration?.status === 'completed'" class="case-generation-progress completed"><header><b>✓ 专属用例已生成并通过校验</b><span>100%</span></header><p>{{ currentCaseGeneration.generatedSpecPath }}</p></section>
           <section class="scenario-selector"><header><div><b>测试场景</b><small></small></div><label><input type="checkbox" :checked="selectedScenarios.length === scenarios.length && scenarios.length > 0" @change="onToggleAllScenarios">全选</label></header><div v-if="scenarioLoading" class="scenario-empty">正在读取项目测试场景…</div><label v-for="item in scenarios" v-else :key="item.id"><input v-model="selectedScenarios" type="checkbox" :value="item.title"><span><b>{{ item.title }}</b><small>{{ item.description }}</small></span></label><div v-if="!scenarioLoading && !scenarios.length" class="scenario-empty">当前测试类型没有可识别的场景，请检查项目运行器。</div></section>
-          <div v-if="mode === 'real'" class="real-test-warning"><b>{{ selectedTestSuite?.readOnly ? '公共用例为只读测试' : '专属真实接口写入提醒' }}</b><p>{{ selectedTestSuite?.readOnly ? '只检查登录态、真实接口响应、查询、重置和页面稳定性，不提交新增、修改或删除请求。' : '专属用例可能创建、修改或删除 E2E 前缀测试数据，并在结束时尝试清理。只有确认测试环境允许写入时才执行。' }}</p></div>
+          <div v-if="mode === 'real'" class="real-test-warning"><b>{{ selectedTestSuite?.readOnly ? '公共用例为只读测试' : '专属真实接口写入提醒' }}</b><p>{{ selectedTestSuite?.readOnly ? '点击开始后会在项目 e2e/specs 目录补充缺失的公共测试文件，并读取真实接口，检查登录态、查询、重置和页面稳定性。已有文件不会被覆盖。' : '专属用例可能创建、修改或删除 E2E 前缀测试数据，并在结束时尝试清理。只有确认测试环境允许写入时才执行。' }}</p></div>
           <label v-if="mode === 'real' && !selectedTestSuite?.readOnly" class="check-row real-confirm"><input v-model="confirmedRealWrite" type="checkbox">我确认当前是允许写入和清理测试数据的环境</label>
           <label v-if="mode === 'real'" class="check-row"><input v-model="useEnvironmentToken" type="checkbox">读取 Windows 用户环境变量 HLZT_TOKEN</label>
           <label v-if="mode === 'real' && !useEnvironmentToken">临时 Token<input v-model="token" type="password" autocomplete="off" placeholder="只传给本次测试子进程，不保存"></label>
           <label v-if="mode === 'real'">测试账号（可选）<input v-model="account" autocomplete="off" placeholder="仅传给支持 E2E_TEST_ACCOUNT 的已有用例"><small>账号和 Token 都不会写入数据库或报告。</small></label>
+          <p v-if="error" role="alert" class="scan-message error">{{ error }}</p>
           <div v-if="preflight" class="preflight-list" :class="{ready:preflight.ready}"><b>{{ preflight.ready ? '执行前检查通过' : '执行前检查未通过' }}</b><ul><li v-for="item in preflight.checks" :key="item.name" :class="{passed:item.passed}"><i>{{ item.passed?'✓':'×' }}</i><span>{{ item.name }}<small>{{ item.detail }}</small></span></li></ul></div>
           <section v-if="testRunning" class="test-run-progress"><header><b>{{ cancellingTest ? '正在取消测试' : '测试正在后台执行' }}</b><span>运行编号 {{ activeRunningRun?.id.slice(0,8) }}</span></header><div><i class="done">✓</i><span><b>执行前检查</b></span></div><div><i class="active">2</i><span><b>{{ cancellingTest ? '停止测试进程' : '执行所选场景' }}</b></span></div><div><i>3</i><span><b>整理测试报告</b></span></div></section>
           <div class="reuse-source"><b>测试来源</b><code v-if="mode === 'real' && selectedTestSuite?.specPath">{{ selectedTestSuite.specPath }}</code><code v-else-if="configuring.caseFilePath">{{ configuring.caseFilePath }}</code><code v-else>{{ configuring.sourcePath }}（尚未添加测试配置）</code></div>
@@ -626,7 +754,8 @@ onBeforeUnmount(() => { testingViewMounted = false; });
 .testing-title-row{display:flex;align-items:center;gap:12px}.testing-title-row h1{margin:0}.testing-title-row select{max-width:430px;height:36px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);color:var(--text);padding:0 11px}.testing-metrics-v2{grid-template-columns:repeat(5,minmax(0,1fr))}.testing-toolbar-v2{grid-template-columns:minmax(320px,1fr) 170px 170px}.test-status.blocked,.test-status.cancelled{background:color-mix(in srgb,var(--warning) 13%,transparent);color:var(--warning)}.test-status.error{background:color-mix(in srgb,var(--danger) 13%,transparent);color:var(--danger)}
 .testing-tabs{display:flex;gap:6px;margin:0 0 16px;padding:5px;width:max-content;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
 .testing-tabs button{padding:9px 16px;border:0;border-radius:8px;background:transparent;color:var(--muted);cursor:pointer}.testing-tabs button.active{background:var(--primary-fill);color:#fff}
-.test-recommendations{margin-bottom:14px;padding:16px}.test-recommendations>header{display:flex;justify-content:space-between;gap:12px}.test-recommendations header p{margin:5px 0 0;color:var(--muted)}.recommendation-actions{display:flex;align-items:center;gap:10px}.recommendation-actions>span{color:var(--primary);font-weight:800}.test-recommendations>div{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px}.test-recommendations article{min-width:0;padding:10px;border:1px solid var(--line);border-radius:9px;display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;align-items:center;gap:9px;background:var(--surface-2)}.test-recommendations article>div{min-width:0;display:flex;flex-direction:column;gap:5px}.test-recommendations article small{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dynamic-menu{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--muted)}
+.dynamic-menu select{flex:1;min-width:150px;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .test-config-v2{width:min(760px,calc(100vw - 50px));max-height:calc(100vh - 60px)}.case-create-option{padding:12px;border:1px solid color-mix(in srgb,var(--primary) 35%,var(--line));border-radius:9px;background:color-mix(in srgb,var(--primary) 6%,transparent)}.case-create-option>span{display:flex;align-items:center;gap:8px;color:var(--text)}.scenario-selector{border:1px solid var(--line);border-radius:10px;overflow:hidden}.scenario-selector>header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 12px;background:var(--surface-2)}.scenario-selector>header>div{display:flex;flex-direction:column;gap:4px}.scenario-selector>header small{color:var(--muted)}.scenario-selector>header label{display:flex;align-items:center;gap:6px;white-space:nowrap}.scenario-selector>label{display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px;padding:10px 12px;border-top:1px solid var(--line);cursor:pointer}.scenario-selector>label>span{display:flex;flex-direction:column;gap:4px}.scenario-selector>label small{color:var(--muted);line-height:1.45}.scenario-empty{padding:15px;text-align:center;color:var(--muted)}.real-confirm{font-weight:700;color:var(--danger)!important}.preflight-list{padding:12px;border:1px solid color-mix(in srgb,var(--danger) 35%,var(--line));border-radius:9px;background:color-mix(in srgb,var(--danger) 5%,transparent)}.preflight-list.ready{border-color:color-mix(in srgb,var(--success) 35%,var(--line));background:color-mix(in srgb,var(--success) 5%,transparent)}.preflight-list ul{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:10px 0 0;padding:0;list-style:none}.preflight-list li{display:flex;gap:7px;color:var(--danger)}.preflight-list li.passed{color:var(--success)}.preflight-list li span{display:flex;flex-direction:column}.preflight-list li small{color:var(--muted);line-height:1.4}
 .test-suite-selector{display:grid;border:1px solid var(--line);border-radius:10px;overflow:hidden}.test-suite-selector>header{padding:11px 12px;background:var(--surface-2)}.test-suite-selector>header>div{display:flex;flex-direction:column;gap:4px}.test-suite-selector small{color:var(--muted);line-height:1.45}.test-suite-selector>label{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:9px;padding:11px 12px;border-top:1px solid var(--line);cursor:pointer}.test-suite-selector>label.active{background:color-mix(in srgb,var(--primary) 8%,transparent)}.test-suite-selector>label>span{display:flex;flex-direction:column;gap:4px}.test-suite-selector>label b{display:flex;align-items:center;gap:8px}.test-suite-selector em{padding:2px 6px;border-radius:99px;background:color-mix(in srgb,var(--primary) 12%,transparent);color:var(--primary);font-size:10px;font-style:normal}.dedicated-case-empty{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px;border-top:1px solid var(--line);background:color-mix(in srgb,var(--warning) 5%,transparent)}.dedicated-case-empty>div{display:flex;min-width:0;flex-direction:column;gap:4px}.dedicated-case-empty button{flex:0 0 auto}.case-generation-progress{display:grid;gap:9px;padding:13px;border:1px solid color-mix(in srgb,var(--primary) 38%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--primary) 6%,transparent)}.case-generation-progress>header{display:flex;align-items:center;justify-content:space-between;gap:12px}.case-generation-progress>header b{display:flex;align-items:center;gap:8px}.case-generation-progress>header b>i{width:14px;height:14px;border:2px solid color-mix(in srgb,var(--primary) 25%,transparent);border-top-color:var(--primary);border-radius:50%;animation:case-spin .8s linear infinite}.case-generation-progress p,.case-generation-progress small{margin:0;color:var(--muted);overflow-wrap:anywhere}.case-generation-progress.completed{border-color:color-mix(in srgb,var(--success) 40%,var(--line));background:color-mix(in srgb,var(--success) 7%,transparent)}.generation-progress-track{height:7px;border-radius:99px;background:var(--surface-2);overflow:hidden}.generation-progress-track>i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,var(--primary),#8f84ff);transition:width .35s ease}@keyframes case-spin{to{transform:rotate(360deg)}}
 .test-config-body.locked>label,.test-config-body.locked>.test-suite-selector,.test-config-body.locked>.scenario-selector,.test-config-body.locked>.real-test-warning{pointer-events:none;opacity:.58}.test-config-body.locked>.case-generation-progress{pointer-events:auto;opacity:1}.test-run-progress{display:grid;gap:10px;padding:13px;border:1px solid color-mix(in srgb,var(--primary) 38%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--primary) 6%,transparent)}.test-run-progress>header{display:flex;justify-content:space-between;align-items:center}.test-run-progress>header span{font:11px ui-monospace,monospace;color:var(--muted)}.test-run-progress>div{display:grid;grid-template-columns:26px minmax(0,1fr);align-items:center;gap:9px}.test-run-progress i{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--surface-2);color:var(--muted);font-style:normal;font-size:11px}.test-run-progress i.done{background:color-mix(in srgb,var(--success) 15%,transparent);color:var(--success)}.test-run-progress i.active{background:var(--primary-fill);color:#fff;animation:test-pulse 1.5s ease-in-out infinite}.test-run-progress span{display:flex;flex-direction:column;gap:3px}.test-run-progress small{color:var(--muted)}@keyframes test-pulse{50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--primary) 12%,transparent)}}

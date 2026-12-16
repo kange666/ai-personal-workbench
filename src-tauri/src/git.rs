@@ -1,8 +1,10 @@
+mod snapshot;
 use crate::{ai, database::DatabaseState, project_identity};
 use chrono::Utc;
 use keyring::Entry;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use snapshot::{RepositoryConfig, Snapshot};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -321,6 +323,7 @@ pub struct GitChangedFile {
 #[serde(rename_all = "camelCase")]
 pub struct GitRepositoryStatus {
     pub repository_path: String,
+    pub staged_revision: Option<String>,
     pub current_branch: String,
     pub branches: Vec<String>,
     pub remote_branches: Vec<String>,
@@ -556,6 +559,9 @@ fn git_status_output(repository: &str) -> Result<String, String> {
 }
 
 fn git_credential_entry() -> Result<Entry, String> {
+    if crate::isolated_audit() {
+        return Err("隔离审查不访问真实凭据。".into());
+    }
     Entry::new(GIT_CREDENTIAL_SERVICE, GIT_CREDENTIAL_ACCOUNT).map_err(|error| error.to_string())
 }
 
@@ -604,29 +610,41 @@ fn command_output(mut command: Command) -> Result<String, String> {
     Ok(if stdout.is_empty() { stderr } else { stdout })
 }
 
+// Git 仍按仓库自身配置联网，显示、索引和记录操作结果只使用去掉凭据的地址。
+pub(crate) fn public_remote(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.contains("://") {
+        if let Ok(mut url) = reqwest::Url::parse(raw) {
+            let _ = url.set_password(None);
+            let _ = url.set_username("");
+            url.set_query(None);
+            url.set_fragment(None);
+            return url.to_string();
+        }
+        return "[远程地址已隐藏]".to_string();
+    }
+    // scp 形式的远程有时带自定义账户。盘符和没有远程主机的本地路径保持不变。
+    if let Some((user, remote)) = raw.rsplit_once('@') {
+        if !user.contains(['/', '\\']) && remote.contains(':') {
+            return remote.split(['?', '#']).next().unwrap_or_default().into();
+        }
+    }
+    raw.to_string()
+}
+
 fn sanitized_git_error(value: &str) -> String {
     let mut result = value.to_string();
     for token in value.split_whitespace() {
-        let start = ["https://", "http://", "ssh://"]
+        let lower = token.to_ascii_lowercase();
+        let start = ["https://", "http://", "ssh://", "git://"]
             .iter()
-            .filter_map(|prefix| token.find(prefix))
+            .filter_map(|prefix| lower.find(prefix))
             .min();
         let Some(start) = start else {
             continue;
         };
         let raw = token[start..].trim_end_matches(['\'', '"', ')', ']', '>', ',', ';']);
-        let Ok(mut url) = reqwest::Url::parse(raw) else {
-            continue;
-        };
-        if !url.username().is_empty() {
-            let _ = url.set_username("[已隐藏]");
-        }
-        let _ = url.set_password(None);
-        if url.query().is_some() {
-            url.set_query(Some("redacted"));
-        }
-        url.set_fragment(None);
-        result = result.replace(raw, url.as_str());
+        result = result.replace(raw, &public_remote(raw));
     }
     result
 }
@@ -806,34 +824,35 @@ fn commit_selected_staged_files(
     repository: &str,
     commit_arguments: &[String],
     selected_files: &[String],
-    staged_files: &[String],
+    snapshot: &Snapshot,
+    index_path: &Path,
 ) -> Result<String, String> {
     let selected = selected_files
         .iter()
         .map(|file| file.replace('\\', "/"))
         .collect::<HashSet<_>>();
-    let other_files = staged_files
+    let mut other_files = snapshot
+        .files
         .iter()
-        .filter(|file| !selected.contains(&file.replace('\\', "/")))
-        .cloned()
+        .filter(|file| is_staged_change(file) && !selected.contains(&file.path.replace('\\', "/")))
+        .map(|file| file.path.clone())
         .collect::<Vec<_>>();
     if other_files.is_empty() {
         return git_operation_output(repository, commit_arguments, false);
     }
 
-    // 使用临时 Git 索引只提交当前建议组，真实暂存区和未暂存修改保持原样。
-    let index_path = git_output(&["-C", repository, "rev-parse", "--git-path", "index"])?;
-    let index_path = PathBuf::from(index_path);
-    let index_path = if index_path.is_absolute() {
-        index_path
-    } else {
-        Path::new(repository).join(index_path)
-    };
+    // 重命名在界面只有新路径，临时索引还要恢复未勾选重命名的旧路径。
+    for (path, original) in &snapshot.renamed {
+        if !selected.contains(path) {
+            other_files.push(original.clone());
+        }
+    }
+    // 用临时索引提交当前组，真实暂存区及未暂存修改保持原样。
     let temporary_index =
         std::env::temp_dir().join(format!("ai-workbench-git-index-{}", uuid::Uuid::new_v4()));
-    fs::copy(&index_path, &temporary_index).map_err(|error| error.to_string())?;
+    fs::copy(index_path, &temporary_index).map_err(|error| error.to_string())?;
     let result = (|| {
-        let has_head = git_output(&["-C", repository, "rev-parse", "--verify", "HEAD"]).is_ok();
+        let has_head = snapshot.head != "(initial)";
         let mut unstage_arguments = if has_head {
             vec![
                 "restore".to_string(),
@@ -854,6 +873,7 @@ fn commit_selected_staged_files(
         unstage
             .arg("-C")
             .arg(repository)
+            .arg("--literal-pathspecs")
             .args(&unstage_arguments)
             .env("GIT_INDEX_FILE", &temporary_index);
         command_output(unstage)?;
@@ -1814,7 +1834,14 @@ fn git_diff_for_commit_files(path: &str, files: &[String], cached: bool) -> Resu
         return Ok(String::new());
     }
     let mut command = Command::new("git");
-    command.args(["-C", path, "-c", "core.quotepath=false", "diff"]);
+    command.args([
+        "-C",
+        path,
+        "--literal-pathspecs",
+        "-c",
+        "core.quotepath=false",
+        "diff",
+    ]);
     if cached {
         command.arg("--cached");
     }
@@ -1937,9 +1964,7 @@ fn include_unanalyzed_commit_files(
     }
     if grouping_mode == "single" && !groups.is_empty() {
         groups[0].files.extend_from_slice(files);
-        groups[0]
-            .commit_message
-            .push_str("\n\n- 更新已暂存的配置、资源或生成文件（未进行 AI 内容分析）");
+        // 跳过 AI 的原因只在工作台提示，不把内部处理说明写进提交历史。
     } else {
         groups.extend(fallback_commit_groups(files, grouping_mode));
     }
@@ -1949,6 +1974,7 @@ async fn generate_ai_commit_groups(
     path: &str,
     changed_files: &[GitChangedFile],
     grouping_mode: &str,
+    model: &str,
 ) -> Result<Vec<PlannedCommitGroup>, String> {
     let files = changed_files
         .iter()
@@ -1961,7 +1987,7 @@ async fn generate_ai_commit_groups(
         let user = format!(
             "把以下全部修改合成一次提交。生成一个概括整体修改的提交标题，并把其中可独立描述的修改分别列入 changeItems；即使多个修改位于同一文件，也要按修改语义拆开。\n输出结构：{{\"title\":\"功能名称\",\"commitMessage\":\"type(scope): 中文总标题\",\"changeItems\":[\"修改明细一\",\"修改明细二\"]}}\n\n本地 Git 修改：\n{context}"
         );
-        let response = ai::complete_with_limit(system, &user, 600).await?;
+        let response = ai::complete_with_model(system, &user, 600, model).await?;
         let summary = parse_ai_single_commit_summary(&response)?;
         let title = summary.title.trim().to_string();
         let commit_message =
@@ -1987,7 +2013,7 @@ async fn generate_ai_commit_groups(
         "按功能关联分组。同一功能的代码、测试、文档和配置必须放在一起，不要按文件类型拆分；互不相关的功能才分开。每组使用一个概括整体修改的提交标题，并把组内可独立描述的修改分别列入 changeItems；即使多个修改位于同一文件，也要按修改语义拆开。必须让下列每个文件编号恰好出现一次。\n文件编号：\n{indexed_files}\n\n输出结构：{{\"groups\":[{{\"title\":\"功能名称\",\"commitMessage\":\"type(scope): 中文总标题\",\"changeItems\":[\"修改明细一\",\"修改明细二\"],\"fileIds\":[1,2]}}]}}\n\n本地 Git 修改：\n{context}"
     );
     let max_tokens = (1_200usize + files.len().saturating_mul(8)).clamp(2_000, 8_000);
-    let response = ai::complete_with_limit(system, &user, max_tokens).await?;
+    let response = ai::complete_with_model(system, &user, max_tokens, model).await?;
     validate_ai_indexed_commit_groups(parse_ai_indexed_commit_plan(&response)?, &files)
 }
 
@@ -2110,6 +2136,17 @@ fn diff_totals(repository: &str, cached: bool) -> Result<(i64, i64), String> {
 }
 
 pub fn scan_git_repositories_for_state(state: &DatabaseState) -> Result<GitScanSummary, String> {
+    static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    crate::diagnostics::run_checked(
+        "git-scan",
+        "Git 项目扫描",
+        || scan_repositories(state),
+        |summary| summary.errors > 0,
+    )
+}
+
+fn scan_repositories(state: &DatabaseState) -> Result<GitScanSummary, String> {
     git_output(&["--version"])
         .map_err(|error| format!("无法运行 Git，请确认已安装并加入 PATH：{error}"))?;
 
@@ -2465,7 +2502,7 @@ fn repository_assets_for_state(state: &DatabaseState) -> Result<Vec<RepositoryAs
                 test_command: row.get(10)?,
                 build_command: row.get(11)?,
                 command_source: row.get(12)?,
-                remote_url: row.get(13)?,
+                remote_url: public_remote(&row.get::<_, String>(13)?),
                 default_branch: row.get(14)?,
                 has_uncommitted_changes: row.get::<_, i64>(15)? != 0,
                 changed_file_count,
@@ -2593,47 +2630,35 @@ fn repository_asset_details_for_state(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|error| error.to_string())?;
+    let remote_url = public_remote(&remote_url);
+    use crate::database::internal_route;
+    project_identity::register_project_key(&connection)?;
+    let display_name = identities.canonical_name(&repository_name, &path);
     let canonical_project = identities.identity_key(&repository_name, &path);
     let mut conversation_statement = connection
         .prepare(
-            "SELECT id,COALESCE(NULLIF(title,''),'未命名 Codex 任务'),COALESCE(updated_at,started_at,''),archived,COALESCE(cwd,''),COALESCE(project_override,'')
-             FROM conversations ORDER BY COALESCE(updated_at,started_at) DESC",
+            "SELECT id,COALESCE(NULLIF(title,''),'未命名 Codex 任务'),COALESCE(updated_at,started_at,''),archived
+             FROM conversations
+             WHERE workspace_identity(COALESCE(NULLIF(project_override,''),cwd),COALESCE(NULLIF(project_override,''),cwd))=?1
+             ORDER BY COALESCE(updated_at,started_at) DESC,id LIMIT 30",
         )
         .map_err(|error| error.to_string())?;
     let conversations = conversation_statement
-        .query_map([], |row| {
-            Ok((
-                RepositoryConversation {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    updated_at: row.get(2)?,
-                    archived: row.get::<_, i64>(3)? != 0,
-                },
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-            ))
+        .query_map([&canonical_project], |row| {
+            Ok(RepositoryConversation {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                updated_at: row.get(2)?,
+                archived: row.get::<_, i64>(3)? != 0,
+            })
         })
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|(_, cwd, project_override)| {
-            identities.identity_key(
-                if project_override.trim().is_empty() {
-                    cwd
-                } else {
-                    project_override
-                },
-                cwd,
-            ) == canonical_project
-        })
-        .map(|(conversation, _, _)| conversation)
-        .take(30)
-        .collect::<Vec<_>>();
+        .map_err(|error| error.to_string())?;
     let mut commit_statement = connection
         .prepare(
             "SELECT commit_hash,subject,committed_at,COALESCE(author_name,''),COALESCE(author_email,'') FROM git_commits
-             WHERE repository_path=?1 ORDER BY committed_at DESC LIMIT 30",
+             WHERE repository_path=?1 ORDER BY committed_at DESC,commit_hash LIMIT 30",
         )
         .map_err(|error| error.to_string())?;
     let commits = commit_statement
@@ -2663,84 +2688,65 @@ fn repository_asset_details_for_state(
             .to_string(),
             status: if item.archived { "archived" } else { "active" }.to_string(),
             updated_at: item.updated_at.clone(),
-            route: format!("/tokens?conversation={}", item.id),
+            route: internal_route("/tokens", &[("conversation", &item.id)]),
         }
     }));
 
     let mut test_statement = connection
         .prepare(
-            "SELECT id,menu_name,status,started_at,project,project_path FROM test_runs
-             ORDER BY started_at DESC,id DESC",
+            "SELECT id,menu_name,status,started_at FROM test_runs WHERE workspace_identity(project,project_path)=?1
+             ORDER BY started_at DESC,id DESC LIMIT 12",
         )
         .map_err(|error| error.to_string())?;
     associations.extend(
         test_statement
-            .query_map([], |row| {
+            .query_map([&canonical_project], |row| {
                 let id: String = row.get(0)?;
-                Ok((
-                    RepositoryAssociation {
-                        route: format!("/testing?run={id}"),
-                        id,
-                        kind: "test".to_string(),
-                        title: row.get(1)?,
-                        status: row.get(2)?,
-                        updated_at: row.get(3)?,
-                        subtitle: "项目测试记录".to_string(),
-                    },
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
+                Ok(RepositoryAssociation {
+                    route: internal_route("/testing", &[("project", &path), ("run", &id)]),
+                    id,
+                    kind: "test".to_string(),
+                    title: row.get(1)?,
+                    status: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    subtitle: "项目测试记录".to_string(),
+                })
             })
             .map_err(|error| error.to_string())?
-            .filter_map(|row| match row {
-                Ok((item, project, source_path)) => {
-                    (identities.identity_key(&project, &source_path) == canonical_project)
-                        .then_some(Ok(item))
-                }
-                Err(error) => Some(Err(error)),
-            })
-            .take(12)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?,
     );
 
     let mut work_statement = connection
         .prepare(
-            "SELECT id,work_type,duration_minutes,updated_at,note,project FROM work_sessions
-             ORDER BY updated_at DESC,id DESC",
+            "SELECT id,work_type,duration_minutes,updated_at,note,date FROM work_sessions
+             WHERE workspace_identity(project,project)=?1 ORDER BY updated_at DESC,id DESC LIMIT 12",
         )
         .map_err(|error| error.to_string())?;
     associations.extend(
         work_statement
-            .query_map([], |row| {
+            .query_map([&canonical_project], |row| {
                 let duration: i64 = row.get(2)?;
                 let note: String = row.get(4)?;
-                Ok((
-                    RepositoryAssociation {
-                        id: row.get(0)?,
-                        kind: "work".to_string(),
-                        title: row.get(1)?,
-                        subtitle: if note.trim().is_empty() {
-                            format!("工作记录 · {duration} 分钟")
-                        } else {
-                            format!("{duration} 分钟 · {note}")
-                        },
-                        status: "recorded".to_string(),
-                        updated_at: row.get(3)?,
-                        route: "/work-records".to_string(),
+                let date: String = row.get(5)?;
+                Ok(RepositoryAssociation {
+                    id: row.get(0)?,
+                    kind: "work".to_string(),
+                    title: row.get(1)?,
+                    subtitle: if note.trim().is_empty() {
+                        format!("工作记录 · {duration} 分钟")
+                    } else {
+                        format!("{duration} 分钟 · {note}")
                     },
-                    row.get::<_, String>(5)?,
-                ))
+                    status: "recorded".to_string(),
+                    updated_at: row.get(3)?,
+                    route: internal_route(
+                        "/work-records",
+                        &[("project", &display_name), ("date", &date)],
+                    ),
+                })
             })
             .map_err(|error| error.to_string())?
-            .filter_map(|row| match row {
-                // 工时只有项目字段；含糊的同名记录保持未匹配，不猜到某个目录。
-                Ok((item, project)) => (identities.identity_key(&project, &project)
-                    == canonical_project)
-                    .then_some(Ok(item)),
-                Err(error) => Some(Err(error)),
-            })
-            .take(12)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?,
     );
@@ -2749,13 +2755,14 @@ fn repository_asset_details_for_state(
         .prepare(
             "SELECT i.item_key,i.id,i.workspace_id,i.title,i.status_label,i.modified_at
              FROM tapd_work_items i JOIN tapd_projects p ON p.workspace_id=i.workspace_id
-             WHERE lower(replace(p.repository_path,'/','\\'))=lower(replace(?1,'/','\\'))
-             ORDER BY COALESCE(NULLIF(i.modified_at,''),i.synced_at) DESC LIMIT 12",
+             WHERE i.item_type='bug' AND ((p.repository_path<>'' AND workspace_identity(p.repository_path,p.repository_path)=?1)
+                OR (p.repository_path='' AND EXISTS(SELECT 1 FROM project_profiles f WHERE 'project:'||f.id=?1 AND f.tapd_workspace_id=p.workspace_id)))
+             ORDER BY COALESCE(NULLIF(i.modified_at,''),i.synced_at) DESC,i.item_key LIMIT 12",
         )
         .map_err(|error| error.to_string())?;
     associations.extend(
         tapd_statement
-            .query_map([&path], |row| {
+            .query_map([&canonical_project], |row| {
                 let workspace_id: String = row.get(2)?;
                 let item_id: String = row.get(1)?;
                 Ok(RepositoryAssociation {
@@ -2765,7 +2772,10 @@ fn repository_asset_details_for_state(
                     subtitle: format!("TAPD 缺陷 #{item_id}"),
                     status: row.get(4)?,
                     updated_at: row.get(5)?,
-                    route: format!("/tapd?project={workspace_id}&item={item_id}"),
+                    route: internal_route(
+                        "/tapd",
+                        &[("project", &workspace_id), ("item", &item_id)],
+                    ),
                 })
             })
             .map_err(|error| error.to_string())?
@@ -2773,16 +2783,19 @@ fn repository_asset_details_for_state(
             .map_err(|error| error.to_string())?,
     );
 
-    let report_pattern = format!("%### {}%", repository_name);
+    // 按已绑定项目或完整 Markdown 标题关联，避免子串和 SQL 通配符串到别的项目。
     let mut report_statement = connection
         .prepare(
             "SELECT id,title,status,updated_at,report_type,content_markdown FROM reports
-             WHERE content_markdown LIKE ?1 ORDER BY updated_at DESC LIMIT 8",
+             WHERE project=?1 OR (project='' AND (
+                 instr(char(10)||replace(content_markdown,char(13),'')||char(10),char(10)||'### '||?1||char(10))>0 OR
+                 instr(char(10)||replace(content_markdown,char(13),'')||char(10),char(10)||'### '||?2||char(10))>0))
+             ORDER BY updated_at DESC,id LIMIT 8",
         )
         .map_err(|error| error.to_string())?;
     associations.extend(
         report_statement
-            .query_map([report_pattern], |row| {
+            .query_map([&display_name, &repository_name], |row| {
                 let id: String = row.get(0)?;
                 let report_type: String = row.get(4)?;
                 let content: String = row.get(5)?;
@@ -2791,7 +2804,7 @@ fn repository_asset_details_for_state(
                     .iter()
                     .any(|keyword| lower.contains(keyword));
                 Ok(RepositoryAssociation {
-                    route: format!("/reports?report={id}"),
+                    route: internal_route("/reports", &[("report", &id)]),
                     id,
                     kind: if is_deployment {
                         "deployment"
@@ -2899,6 +2912,8 @@ pub async fn generate_commit_plan(
     path: String,
     grouping_mode: String,
     use_ai: Option<bool>,
+    files: Option<Vec<String>>,
+    staged_revision: Option<String>,
 ) -> Result<CommitPlanView, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -2907,6 +2922,8 @@ pub async fn generate_commit_plan(
             path,
             grouping_mode,
             use_ai,
+            files,
+            staged_revision,
         ))
     })
     .await
@@ -2918,17 +2935,32 @@ async fn generate_commit_plan_for_state(
     path: String,
     grouping_mode: String,
     use_ai: Option<bool>,
+    files: Option<Vec<String>>,
+    staged_revision: Option<String>,
 ) -> Result<CommitPlanView, String> {
+    ensure_managed_repository(state, &path)?;
+    let snapshot = Snapshot::read(&path)?;
+    snapshot.verify(staged_revision.as_deref())?;
     let grouping_mode = normalized_commit_grouping_mode(&grouping_mode)?;
-    let expected_state = smart_review_state(&path).ok();
-    let status = git_status_output(&path)?;
-    if status.is_empty() {
+    let expected_state = Some(snapshot.review_state(&path)?);
+    if snapshot.files.is_empty() {
         return Err("当前工作区没有未提交修改".to_string());
     }
-    let changed_files = parse_changed_files(&status)
+    let mut changed_files = snapshot
+        .files
         .into_iter()
         .filter(is_staged_change)
         .collect::<Vec<_>>();
+    if let Some(files) = files {
+        let wanted = files
+            .into_iter()
+            .map(|name| name.replace('\\', "/"))
+            .collect::<HashSet<_>>();
+        changed_files.retain(|file| wanted.contains(&file.path.replace('\\', "/")));
+        if wanted.len() != changed_files.len() {
+            return Err("选中的文件已不在暂存区，已保留提交信息，请刷新后核对。".into());
+        }
+    }
     if changed_files.is_empty() {
         return Err("Git 暂存区为空，请先执行添加（git add）后再生成提交建议。".to_string());
     }
@@ -2947,17 +2979,15 @@ async fn generate_commit_plan_for_state(
     let has_sensitive = excluded_changed_files
         .iter()
         .any(|file| sensitive_path(&file.path));
-    let diff_warning = git_output(&["-C", &path, "diff", "--cached", "--check"])
-        .err()
-        .unwrap_or_default();
+    let diff_warning = use_ai.unwrap_or(true)
+        && git_output(&["-C", &path, "diff", "--cached", "--check"]).is_err();
     let risk_level = if has_sensitive {
         "高"
-    } else if !diff_warning.is_empty() || !excluded_files.is_empty() {
+    } else if diff_warning || !excluded_files.is_empty() {
         "中"
     } else {
         "低"
     };
-    let ai_model = ai::ai_status().model;
     let (mut groups, generator, model, generation_warning) = if eligible_files.is_empty() {
         (
             Vec::new(),
@@ -2966,13 +2996,34 @@ async fn generate_commit_plan_for_state(
             String::new(),
         )
     } else if use_ai.unwrap_or(true) {
-        match generate_ai_commit_groups(&path, &eligible_changed_files, grouping_mode).await {
-            Ok(groups) => (groups, "deepseek".to_string(), ai_model, String::new()),
-            Err(_) => (
+        let result = async {
+            let override_model = ai::models::read(&*state.connect()?)?.commit;
+            let model = ai::models::effective(&override_model);
+            let groups =
+                generate_ai_commit_groups(&path, &eligible_changed_files, grouping_mode, model)
+                    .await?;
+            Ok::<_, String>((groups, model.to_owned()))
+        }
+        .await;
+        match result {
+            Ok((groups, ai_model)) => (groups, "deepseek".to_string(), ai_model, String::new()),
+            Err(reason) => (
                 fallback_commit_groups(&eligible_files, grouping_mode),
                 "rules".to_string(),
                 String::new(),
-                String::new(),
+                format!(
+                    "{}已改用本地规则，请核对提交信息。",
+                    if reason.starts_with("DeepSeek ")
+                        || reason.starts_with("尚未配置 DeepSeek")
+                        || reason.starts_with("AI 模型配置")
+                    {
+                        &reason
+                    } else if reason.starts_with("AI ") {
+                        "AI 返回的提交建议不完整或格式有误。"
+                    } else {
+                        "无法准备 AI 提交建议。"
+                    }
+                ),
             ),
         }
     } else {
@@ -2989,7 +3040,11 @@ async fn generate_commit_plan_for_state(
     let summary = format!(
         "识别 {} 个已暂存文件，{}生成 {} 组提交建议{}；未暂存文件未参与判断。",
         changed_files.len(),
-        "智能",
+        if generator == "deepseek" {
+            "AI "
+        } else {
+            "本地规则"
+        },
         groups.len(),
         if excluded_files.is_empty() {
             String::new()
@@ -3000,6 +3055,10 @@ async fn generate_commit_plan_for_state(
             )
         }
     );
+    // 等待外部建议时暂存区可能已变更。核验放在数据库事务之前，避免阻塞其他写入。
+    if use_ai.unwrap_or(true) {
+        Snapshot::read(&path)?.verify(Some(&snapshot.revision))?;
+    }
     let mut connection = state.connect()?;
     let transaction = connection
         .transaction()
@@ -3011,14 +3070,14 @@ async fn generate_commit_plan_for_state(
         } else {
             "本组由本地规则生成，提交前请核对提交信息"
         };
-        transaction.execute("INSERT INTO commit_groups(id,plan_id,group_order,title,commit_message,files_json,risk_notes,verification_notes,status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'suggested')", params![uuid::Uuid::new_v4().to_string(),plan_id,order as i64,group.title,group.commit_message,serde_json::to_string(&group.files).map_err(|error| error.to_string())?,group_risk,if diff_warning.is_empty(){"建议执行项目已配置的安全测试命令"}else{"git diff --check 未通过，请先处理空白或冲突标记"}]).map_err(|error| error.to_string())?;
+        transaction.execute("INSERT INTO commit_groups(id,plan_id,group_order,title,commit_message,files_json,risk_notes,verification_notes,status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'suggested')", params![uuid::Uuid::new_v4().to_string(),plan_id,order as i64,group.title,group.commit_message,serde_json::to_string(&group.files).map_err(|error| error.to_string())?,group_risk,if !diff_warning{"建议执行项目已配置的安全测试命令"}else{"git diff --check 未通过，请先处理空白或冲突标记"}]).map_err(|error| error.to_string())?;
     }
     transaction.commit().map_err(|error| error.to_string())?;
-    if expected_state.is_some() && smart_review_state(&path).ok() != expected_state {
-        return Err("生成期间分支或暂存内容发生变化，请重新生成提交信息。".into());
-    }
     let mut plan = latest_commit_plan(&*state.connect()?, &path)?
         .ok_or_else(|| "提交建议生成失败".to_string())?;
+    if plan.id != plan_id {
+        return Err("提交建议已经刷新，请核对后再操作。".into());
+    }
     plan.expected_state = expected_state;
     Ok(plan)
 }
@@ -3048,15 +3107,15 @@ pub fn save_repository_asset(
 }
 
 fn refresh_basic_repository_state(state: &DatabaseState, path: &str) -> Result<(), String> {
-    let branch = git_output(&["-C", path, "branch", "--show-current"])
-        .unwrap_or_else(|_| "HEAD".to_string());
-    let status = git_status_output(path)?;
-    let changed_file_count = parse_changed_files(&status).len() as i64;
-    let (ahead_count, behind_count) = repository_ahead_behind(path);
-    let remote_url =
-        git_output(&["-C", path, "config", "--get", "remote.origin.url"]).unwrap_or_default();
-    let user_name = git_output(&["-C", path, "config", "user.name"]).unwrap_or_default();
-    let user_email = git_output(&["-C", path, "config", "user.email"]).unwrap_or_default();
+    let status = Snapshot::read(path)?;
+    let branch = status.branch;
+    let changed_file_count = status.files.len() as i64;
+    let (ahead_count, behind_count) = (status.ahead, status.behind);
+    let RepositoryConfig {
+        name: user_name,
+        email: user_email,
+        remote: remote_url,
+    } = RepositoryConfig::read(path)?;
     let now = Utc::now().to_rfc3339();
     let connection = state.connect()?;
     connection
@@ -4199,45 +4258,17 @@ pub async fn git_repository_status(
 
 fn repository_status(state: &DatabaseState, path: String) -> Result<GitRepositoryStatus, String> {
     ensure_managed_repository(&state, &path)?;
-    let status = git_status_output(&path)?;
-    let current_branch = git_output(&["-C", &path, "branch", "--show-current"])
-        .unwrap_or_else(|_| "HEAD".to_string());
-    let upstream = git_output(&[
-        "-C",
-        &path,
-        "rev-parse",
-        "--abbrev-ref",
-        "--symbolic-full-name",
-        "@{upstream}",
-    ])
-    .unwrap_or_default();
-    let (ahead, behind) = if upstream.is_empty() {
-        (0, 0)
-    } else {
-        let counts = git_output(&[
-            "-C",
-            &path,
-            "rev-list",
-            "--left-right",
-            "--count",
-            "HEAD...@{upstream}",
-        ])
-        .unwrap_or_default();
-        let values = counts.split_whitespace().collect::<Vec<_>>();
-        (
-            values
-                .first()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
-            values
-                .get(1)
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0),
-        )
-    };
-    let changed_files = parse_changed_files(&status);
-    let remote_url =
-        git_output(&["-C", &path, "config", "--get", "remote.origin.url"]).unwrap_or_default();
+    let status = Snapshot::read(&path)?;
+    let current_branch = status.branch;
+    let upstream = status.upstream;
+    let (ahead, behind) = (status.ahead, status.behind);
+    let changed_files = status.files;
+    let has_changes = !changed_files.is_empty();
+    let RepositoryConfig {
+        name,
+        email,
+        remote: remote_url,
+    } = RepositoryConfig::read(&path)?;
     state
         .connect()?
         .execute(
@@ -4247,7 +4278,7 @@ fn repository_status(state: &DatabaseState, path: String) -> Result<GitRepositor
                 path,
                 current_branch,
                 remote_url,
-                (!status.is_empty()) as i64,
+                has_changes as i64,
                 changed_files.len() as i64,
                 ahead,
                 behind
@@ -4256,6 +4287,11 @@ fn repository_status(state: &DatabaseState, path: String) -> Result<GitRepositor
         .map_err(|error| error.to_string())?;
     Ok(GitRepositoryStatus {
         repository_path: path.clone(),
+        staged_revision: if changed_files.iter().any(is_staged_change) {
+            Some(status.revision)
+        } else {
+            None
+        },
         current_branch,
         branches: local_branches(&path)?,
         remote_branches: remote_branches(&path)?,
@@ -4263,12 +4299,15 @@ fn repository_status(state: &DatabaseState, path: String) -> Result<GitRepositor
         upstream,
         ahead,
         behind,
-        user_name: git_output(&["-C", &path, "config", "user.name"])
-            .unwrap_or_else(|_| DEFAULT_GIT_USERNAME.to_string()),
-        user_email: git_output(&["-C", &path, "config", "user.email"]).unwrap_or_default(),
-        has_uncommitted_changes: !status.is_empty(),
+        user_name: if name.is_empty() {
+            DEFAULT_GIT_USERNAME.to_owned()
+        } else {
+            name
+        },
+        user_email: email,
+        has_uncommitted_changes: has_changes,
         merge_in_progress: merge_in_progress(&path),
-        has_workbench_stash: workbench_stash_reference(&path)?.is_some(),
+        has_workbench_stash: status.has_stash && workbench_stash_reference(&path)?.is_some(),
         changed_files,
         credential: git_credential_status_value(),
     })
@@ -4277,7 +4316,7 @@ fn repository_status(state: &DatabaseState, path: String) -> Result<GitRepositor
 fn operation_result(message: &str, output: String, commit_hash: String) -> GitOperationResult {
     GitOperationResult {
         message: message.to_string(),
-        output,
+        output: sanitized_git_error(&output),
         commit_hash,
     }
 }
@@ -4831,9 +4870,17 @@ fn remove_restored_smart_untracked(path: &str, stash_hash: &str) -> Result<(), S
 }
 
 fn smart_review_state(path: &str) -> Result<String, String> {
+    let head = match git_output(&["-C", path, "rev-parse", "--verify", "HEAD"]) {
+        Ok(head) => head,
+        Err(err) => {
+            let branch =
+                git_output(&["-C", path, "symbolic-ref", "--short", "HEAD"]).map_err(|_| err)?;
+            format!("unborn/{branch}")
+        }
+    };
     Ok(format!(
         "{}:{}",
-        git_output(&["-C", path, "rev-parse", "HEAD"])?,
+        head,
         git_output(&["-C", path, "write-tree"])?
     ))
 }
@@ -6118,11 +6165,19 @@ pub async fn execute_commit_plan_group(
     group_id: String,
     commit_message: String,
     expected_state: Option<String>,
+    staged_revision: Option<String>,
 ) -> Result<GitOperationResult, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = RepositoryOperationGuard::acquire(&path)?;
-        execute_commit_plan_group_for_state(&state, path, group_id, commit_message, expected_state)
+        execute_commit_plan_group_for_state(
+            &state,
+            path,
+            group_id,
+            commit_message,
+            expected_state,
+            staged_revision,
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -6134,20 +6189,15 @@ fn execute_commit_plan_group_for_state(
     group_id: String,
     commit_message: String,
     expected_state: Option<String>,
+    staged_revision: Option<String>,
 ) -> Result<GitOperationResult, String> {
     ensure_managed_repository(&state, &path)?;
-    if let Some(expected) = expected_state {
-        if smart_review_state(&path)? != expected {
-            return Err(
-                "操作期间分支或暂存内容发生变化，已停止自动提交，请重新运行智能提交。".to_string(),
-            );
-        }
+    if commit_message.trim().is_empty() || commit_message.contains('\0') {
+        return Err("请填写有效的提交信息。".to_string());
     }
-    if !valid_conventional_commit_message(&commit_message) {
-        return Err(
-            "提交信息格式应为 type(scope): 描述，例如 feat(workflow): 新增通用提交审核页面。"
-                .to_string(),
-        );
+    let (index_path, merging) = snapshot::commit_paths(&path)?;
+    if merging {
+        return Err("有尚未处理的合并，请先解决冲突并完成合并。".into());
     }
     let (files_json, group_status): (String, String) = state
         .connect()?
@@ -6167,10 +6217,20 @@ fn execute_commit_plan_group_for_state(
     if files.is_empty() {
         return Err("提交建议中没有可提交文件。".to_string());
     }
-    let current_status = git_status_output(&path)?;
-    let staged_files = parse_changed_files(&current_status)
-        .into_iter()
-        .filter(is_staged_change)
+    let config = RepositoryConfig::read(&path)?;
+    let current = Snapshot::read(&path)?;
+    current.verify(staged_revision.as_deref())?;
+    if let Some(expected) = expected_state {
+        if current.review_state(&path)? != expected {
+            return Err(
+                "操作期间分支或暂存内容发生变化，已停止提交，请刷新并重新核对。".to_string(),
+            );
+        }
+    }
+    let staged_files = current
+        .files
+        .iter()
+        .filter(|file| is_staged_change(file))
         .map(|file| file.path.replace('\\', "/"))
         .collect::<Vec<_>>();
     let staged_paths = staged_files.iter().cloned().collect::<HashSet<_>>();
@@ -6180,10 +6240,16 @@ fn execute_commit_plan_group_for_state(
     {
         return Err("部分文件已不在 Git 暂存区，请重新生成提交建议。".to_string());
     }
-    let effective_name = git_output(&["-C", &path, "config", "user.name"])
-        .unwrap_or_else(|_| DEFAULT_GIT_USERNAME.to_string());
-    let effective_email = git_output(&["-C", &path, "config", "user.email"])
-        .unwrap_or_else(|_| format!("{DEFAULT_GIT_USERNAME}@users.noreply.github.com"));
+    let effective_name = if config.name.is_empty() {
+        DEFAULT_GIT_USERNAME.to_string()
+    } else {
+        config.name
+    };
+    let effective_email = if config.email.is_empty() {
+        format!("{DEFAULT_GIT_USERNAME}@users.noreply.github.com")
+    } else {
+        config.email
+    };
     let commit_arguments = vec![
         "-c".to_string(),
         format!("user.name={effective_name}"),
@@ -6193,22 +6259,31 @@ fn execute_commit_plan_group_for_state(
         "-m".to_string(),
         commit_message.clone(),
     ];
-    let output = match commit_selected_staged_files(&path, &commit_arguments, &files, &staged_files)
-    {
-        Ok(output) => output,
-        Err(error) => return Err(format!("提交失败，暂存区未被改动：{error}")),
-    };
-    let commit_hash = import_head_commit(&state, &path)?;
-    let connection = state.connect()?;
-    connection
-        .execute(
+    let output =
+        match commit_selected_staged_files(&path, &commit_arguments, &files, &current, &index_path)
+        {
+            Ok(output) => output,
+            Err(error) => return Err(format!("提交未完成，请核对仓库检查结果：{error}")),
+        };
+    // Git 已成功时，附属索引或数据库刷新失败不能误报为提交失败。
+    let imported = import_head_commit(state, &path);
+    let commit_hash = imported
+        .clone()
+        .unwrap_or_else(|_| git_output(&["-C", &path, "rev-parse", "HEAD"]).unwrap_or_default());
+    let recorded = (|| -> Result<(), String> {
+        state.connect()?.execute(
             "UPDATE commit_groups SET status='committed',commit_message=?2,commit_hash=?3,confirmed_at=?4,committed_at=?4 WHERE id=?1",
             params![group_id, commit_message, commit_hash, Utc::now().to_rfc3339()],
-        )
-        .map_err(|error| error.to_string())?;
-    refresh_basic_repository_state(&state, &path)?;
+        ).map_err(|error| error.to_string())?;
+        imported?;
+        refresh_basic_repository_state(state, &path)
+    })();
     Ok(operation_result(
-        "提交已完成，未自动推送。",
+        if recorded.is_ok() {
+            "提交已完成，未自动推送。"
+        } else {
+            "本地提交已完成，历史刷新失败，请刷新仓库，不要重复提交。"
+        },
         output,
         commit_hash,
     ))
@@ -6216,6 +6291,107 @@ fn execute_commit_plan_group_for_state(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_assets_do_not_invalidate_ai_details() {
+        let text =
+            super::commit_message_with_details("fix(ui): 更新图标", &["调整图标尺寸".into()]);
+        let mut groups = vec![super::PlannedCommitGroup {
+            title: "图标".into(),
+            commit_message: text.clone(),
+            files: vec!["button.ts".into()],
+        }];
+        super::include_unanalyzed_commit_files(&mut groups, &["icon.png".into()], "single");
+        assert_eq!(groups[0].commit_message, text);
+        assert!(super::valid_conventional_commit_message(
+            &groups[0].commit_message
+        ));
+        assert_eq!(groups[0].files, ["button.ts", "icon.png"]);
+    }
+
+    #[test]
+    fn scoped_manual_commit_checks_index_and_preserves_other_rename() {
+        let dir = std::env::temp_dir().join(format!("astrion-scope-{}", uuid::Uuid::new_v4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let path = repo.display().to_string();
+        let run = |args: &[&str]| {
+            super::git_operation_output(
+                &path,
+                &args.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                false,
+            )
+            .unwrap()
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.test"]);
+        let db = crate::database::DatabaseState::new(dir.join("workbench.sqlite3")).unwrap();
+        db.connect().unwrap().execute("INSERT INTO repository_assets(path,name,last_scanned_at,updated_at) VALUES(?1,'测试','now','now')", [&path]).unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO git_repositories(path,name,last_scanned_at) VALUES(?1,'测试','now')",
+                [&path],
+            )
+            .unwrap();
+        std::fs::write(repo.join("old.txt"), "other\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        run(&["add", "--", "old.txt", "a.txt"]);
+        assert!(super::smart_review_state(&path)
+            .unwrap()
+            .starts_with("unborn/"));
+        run(&["commit", "-m", "init"]);
+        run(&["mv", "old.txt", "new.txt"]);
+        let stale = super::Snapshot::read(&path).unwrap().revision;
+        std::fs::write(repo.join("a.txt"), "selected\n").unwrap();
+        run(&["add", "--", "a.txt"]);
+        let snapshot = super::Snapshot::read(&path).unwrap();
+        assert!(snapshot.verify(Some(&stale)).is_err());
+        let revision = snapshot.revision;
+        std::fs::write(repo.join("a.txt"), "not staged\n").unwrap();
+        let plan = tauri::async_runtime::block_on(super::generate_commit_plan_for_state(
+            &db,
+            path.clone(),
+            "single".into(),
+            Some(false),
+            Some(vec!["a.txt".into()]),
+            Some(revision.clone()),
+        ))
+        .unwrap();
+        assert_eq!(plan.groups[0].files, ["a.txt"]);
+        assert!(super::execute_commit_plan_group_for_state(
+            &db,
+            path.clone(),
+            plan.groups[0].id.clone(),
+            " ".into(),
+            plan.expected_state.clone(),
+            None
+        )
+        .is_err());
+        super::execute_commit_plan_group_for_state(
+            &db,
+            path.clone(),
+            plan.groups[0].id.clone(),
+            "更新页面\n\n手写正文".into(),
+            plan.expected_state,
+            Some(revision),
+        )
+        .unwrap();
+        assert_eq!(run(&["show", "HEAD:a.txt"]), "selected");
+        assert_eq!(run(&["show", "HEAD:old.txt"]), "other");
+        assert_eq!(
+            run(&["diff", "--cached", "--name-status"]),
+            "R100\told.txt\tnew.txt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "not staged\n"
+        );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn commit_warning_files_are_included_without_ai_content() {
         for mode in ["single", "feature"] {
@@ -6282,6 +6458,8 @@ mod tests {
             path.clone(),
             "single".into(),
             Some(true),
+            None,
+            None,
         ))
         .unwrap();
         assert_eq!(plan.generator, "rules");
@@ -6295,6 +6473,7 @@ mod tests {
             plan.groups[0].id.clone(),
             "chore(config): 更新环境配置".into(),
             plan.expected_state,
+            None,
         )
         .unwrap();
         assert_eq!(run(&["show", "HEAD:.env.development"]), "APP_MODE=staged");
@@ -6535,6 +6714,22 @@ mod tests {
         assert!(!error.contains("example-token"));
         assert!(error.contains("git.example"));
         assert!(error.contains("denied"));
+        assert_eq!(
+            super::public_remote("https://demo:dummy@example.test/repo?t=1#fragment"),
+            "https://example.test/repo"
+        );
+        assert_eq!(
+            super::public_remote("ssh://someone@example.test:4022/repo"),
+            "ssh://example.test:4022/repo"
+        );
+        assert_eq!(
+            super::public_remote("git@example.test:team/demo.git"),
+            "example.test:team/demo.git"
+        );
+        assert_eq!(
+            super::public_remote("C:/repos/@test/demo"),
+            "C:/repos/@test/demo"
+        );
     }
 
     #[cfg(windows)]
@@ -8280,7 +8475,8 @@ mod tests {
             &repository,
             &commit_arguments,
             &["first.txt".to_string()],
-            &["first.txt".to_string(), "second.txt".to_string()],
+            &super::Snapshot::read(&repository).unwrap(),
+            &super::snapshot::commit_paths(&repository).unwrap().0,
         )
         .unwrap();
 

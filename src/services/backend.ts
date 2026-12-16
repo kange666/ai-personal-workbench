@@ -20,7 +20,7 @@ export interface BackgroundTaskStatus {
 }
 
 export async function listBackgroundTaskStatus(): Promise<BackgroundTaskStatus[]> {
-  return invoke<BackgroundTaskStatus[]>("list_background_task_status");
+  return invoke<BackgroundTaskStatus[]>("list_sync_status");
 }
 
 export interface GpuPerformance {
@@ -236,7 +236,48 @@ export interface ApifoxCredentialStatus {
   source: string;
 }
 
-export type ApiSyncStatus = "never" | "syncing" | "ready" | "stale" | "error";
+export type ApiSyncStatus = "never" | "syncing" | "ready" | "partial" | "stale" | "error";
+
+export interface ApiSyncSelection {
+  ids?: string[];
+  tag?: string;
+  module?: string;
+  confirmRemoved?: string[];
+}
+
+export interface ApiSyncIssue {
+  id: string;
+  label: string;
+  reason: string;
+  module?: string;
+  method?: string;
+  fieldNames?: string;
+}
+export interface ApiSyncCheck {
+  lastCompleteAt?: string | null;
+  expected?: number | null;
+  received: number;
+  duplicates: number;
+  added?: number;
+  updated?: number;
+  removed?: number;
+  failed: ApiSyncIssue[];
+  missing: ApiSyncIssue[];
+  scope: string;
+  note: string;
+  checkedAt: string;
+}
+
+export interface ApiChange {
+  id: number;
+  endpointId: string;
+  title: string;
+  method: string;
+  path: string;
+  kind: "added" | "updated" | "removed";
+  changes: string[];
+  at: string;
+}
 
 export interface ApiSource {
   id: string;
@@ -267,6 +308,11 @@ export interface ApiEndpointFilter {
 }
 
 export interface ApiEndpointSummary {
+  remoteId?: string;
+  moduleId?: string;
+  fieldMatch?: string;
+  changed?: boolean;
+  favorite?: boolean;
   id: string;
   sourceId: string;
   operationId: string;
@@ -350,6 +396,7 @@ export interface ApiTestExecutionRequest {
 }
 
 export interface ApiTagExport {
+  parts?: number;
   sourceId: string;
   tagPath: string;
   openapiUrl: string;
@@ -485,6 +532,17 @@ export interface RepositoryAssociation {
   status: string;
   updatedAt: string;
   route: string;
+}
+
+export interface ProjectOverview {
+  name: string;
+  ambiguous: boolean;
+  minutes: number | null;
+  tokens: number;
+  tapd: Array<{ id: string; name: string; pending: number | null; syncFailed: boolean }>;
+  api: { sourceId: string; status: string; added: number; updated: number; removed: number } | null;
+  failedTests: Array<{ id: string; title: string }>;
+  tasks: Array<{ id: string; title: string }>;
 }
 
 export interface RepositoryAssetDetails {
@@ -624,6 +682,7 @@ export interface GitChangedFile {
 
 export interface GitRepositoryStatus {
   repositoryPath: string;
+  stagedRevision?: string;
   currentBranch: string;
   branches: string[];
   remoteBranches: string[];
@@ -756,6 +815,7 @@ export interface TapdCodexJob {
   changedFiles: string[];
   testSummary: string;
   reviewStatus: "pending" | "accepted" | "changes_requested";
+  reviewSteps?: Array<{ key: string; label: string; state: "pending" | "failed" | "done" | "skipped" | "unknown"; detail: string }>;
   reviewNote: string;
   reviewedAt?: string;
   triggerSource: "manual" | "auto";
@@ -799,6 +859,12 @@ export interface CommitPlan {
 }
 
 export interface TokenSummary {
+  archivedCount?: number;
+  resetCount?: number;
+  undatedTokens?: number;
+  missingUsage?: number;
+  mismatchCount?: number;
+  unverifiedTokens?: number;
   conversationCount: number;
   messageCount: number;
   activeDays: number;
@@ -923,7 +989,7 @@ export interface DailyActivity {
 
 export interface WorkspaceSearchResult {
   id: string;
-  kind: "任务" | "Codex 对话" | "报告" | "知识" | "内容" | "接口";
+  kind: "项目" | "缺陷" | "任务" | "Codex 对话" | "报告" | "知识" | "内容" | "接口";
   title: string;
   subtitle: string;
   date?: string;
@@ -949,6 +1015,12 @@ export interface ContentIdea {
 }
 
 export interface ReportRecord {
+  bodyLoaded?: boolean;
+  sectionProjects?: string[];
+  project?: string;
+  manual?: boolean;
+  hasDraft?: boolean;
+  hasCandidate?: boolean;
   id: string;
   reportType: "daily" | "weekly" | "monthly";
   periodStart: string;
@@ -982,6 +1054,9 @@ export interface KnowledgeItem {
   confirmed: boolean;
   createdAt: string;
   updatedAt: string;
+  automatic?: boolean;
+  staleReason?: string;
+  mappedProject?: string;
 }
 
 export interface KnowledgeSyncSummary {
@@ -993,10 +1068,17 @@ export interface KnowledgeSyncSummary {
   skills: number;
 }
 
+export interface AiFeatureModels {
+  commit: string;
+  report: string;
+  knowledge: string;
+}
+
 export interface AiStatus {
   configured: boolean;
   source: string;
   model: string;
+  models?: AiFeatureModels;
 }
 
 export type TranslationDirection = "zh-to-en" | "en-to-zh";
@@ -1014,6 +1096,7 @@ export interface ErrorTranslation {
 
 export interface KnowledgeAnswer {
   answer: string;
+  localReason?: string;
   sources: Array<{ id: string; title: string; sourceType: string; sourceId?: string }>;
 }
 
@@ -1036,6 +1119,8 @@ export interface TestProject {
   pageCount: number;
   capabilities: TestCapabilities;
   warnings: string[];
+  menuSources?: string[];
+  dynamicMenuCount?: number;
 }
 
 export interface TestScenario {
@@ -1348,6 +1433,7 @@ export interface DailyWorkMinutes {
 }
 
 export interface WorkSummary {
+  effectiveMinutesById?: Record<string,number>;
   startDate: string;
   endDate: string;
   totalMinutes: number;
@@ -1442,6 +1528,10 @@ export interface TestRecommendation {
   changedFiles: string[];
   reason: string;
   recommendedMode: TestRun["mode"];
+  evidence: Array<{ file:string; reason:string; origin:string }>;
+  endpoints: Array<{ id:string; sourceId:string; title:string; method:string; path:string; file:string }>;
+  scenarios: string[];
+  executable: boolean;
 }
 
 export async function getBackupStatus(): Promise<BackupStatus> {
@@ -1523,6 +1613,10 @@ export async function scanCodexSessions(): Promise<CodexScanSummary> {
   return invoke<CodexScanSummary>("scan_codex_sessions");
 }
 
+export function recalculateTokenUsage() {
+  return invoke<{ events: number; correctedConversations: number }>("recalculate_token_usage");
+}
+
 export async function getCodexQuota(): Promise<CodexQuotaSnapshot> {
   return invoke<CodexQuotaSnapshot>("codex_quota");
 }
@@ -1599,8 +1693,24 @@ export async function removeApiSource(sourceId: string): Promise<void> {
   await invoke("remove_api_source", { sourceId });
 }
 
-export async function syncApiSource(sourceId: string): Promise<ApiSyncSummary> {
-  return invoke<ApiSyncSummary>("sync_api_source", { sourceId });
+export async function syncApiSource(sourceId: string, selection?: ApiSyncSelection): Promise<ApiSyncSummary> {
+  return invoke<ApiSyncSummary>("sync_api_source", { sourceId, selection: selection ?? null });
+}
+
+export function apiSyncCheck(sourceId: string) {
+  return invoke<ApiSyncCheck | null>("api_sync_check", { sourceId });
+}
+
+export function apiChangeLog(sourceId: string, endpointId?: string, before?: number) {
+  return invoke<ApiChange[]>("api_change_log", { sourceId, endpointId, before });
+}
+
+export function apiProjectLink(repositoryPath: string, sourceId?: string) {
+  return invoke<string | null>("api_project_link", { repositoryPath, sourceId });
+}
+
+export function setApiFavorite(endpointId: string, favorite: boolean) {
+  return invoke<void>("set_api_favorite", { endpointId, favorite });
 }
 
 export async function syncAllApiSources(): Promise<ApiSyncSummary[]> {
@@ -1711,6 +1821,24 @@ export async function listRepositoryAssets(): Promise<RepositoryAsset[]> {
   return invoke<RepositoryAsset[]>("list_repository_assets");
 }
 
+export interface WorkRecordContext {
+  projects: string[];
+  repositoryPath?: string | null;
+  paths: string[];
+  conversations: Array<{id:string; title:string; time:string}>;
+  commits: Array<{id:string; title:string; time:string}>;
+  recentTest?: Pick<TestRun,"id"|"menuName"|"status"|"startedAt"> | null;
+  knowledge: Pick<KnowledgeItem,"id"|"title"|"updatedAt">[];
+  taskIds: string[];
+}
+export function getWorkRecordContext(project:string) {
+  return invoke<WorkRecordContext>("work_record_context",{project});
+}
+
+export function getProjectOverview(path: string) {
+  return invoke<ProjectOverview>("project_overview", {path});
+}
+
 export async function getRepositoryAssetDetails(path: string): Promise<RepositoryAssetDetails> {
   return invoke<RepositoryAssetDetails>("repository_asset_details", { path });
 }
@@ -1719,8 +1847,8 @@ export async function saveRepositoryAsset(asset: RepositoryAssetUpdate): Promise
   await invoke("save_repository_asset", { asset });
 }
 
-export async function generateCommitPlan(path: string, groupingMode: CommitGroupingMode, useAi = true): Promise<CommitPlan> {
-  return invoke<CommitPlan>("generate_commit_plan", { path, groupingMode, useAi });
+export async function generateCommitPlan(path: string, groupingMode: CommitGroupingMode, useAi = true, files?: string[], stagedRevision?: string): Promise<CommitPlan> {
+  return invoke<CommitPlan>("generate_commit_plan", { path, groupingMode, useAi, files, stagedRevision });
 }
 
 export async function setRepositoryPinned(path: string, pinned: boolean): Promise<void> {
@@ -1885,8 +2013,8 @@ export async function revertGitRepositoryCommit(path: string, commitHash: string
   return invoke<GitOperationResult>("git_revert_repository_commit", { path, commitHash });
 }
 
-export async function commitGitPlanGroup(path: string, groupId: string, commitMessage: string, expectedState?: string): Promise<GitOperationResult> {
-  return invoke<GitOperationResult>("execute_commit_plan_group", { path, groupId, commitMessage, expectedState });
+export async function commitGitPlanGroup(path: string, groupId: string, commitMessage: string, expectedState?: string | null, stagedRevision?: string): Promise<GitOperationResult> {
+  return invoke<GitOperationResult>("execute_commit_plan_group", { path, groupId, commitMessage, expectedState, stagedRevision });
 }
 
 export async function getTapdStatus(): Promise<TapdStatus> {
@@ -1965,36 +2093,52 @@ export async function runTapdCodexJobTests(id: string): Promise<TapdCodexJob> {
   return invoke<TapdCodexJob>("run_tapd_codex_job_tests", { id });
 }
 
-export async function reviewTapdCodexJob(id: string, decision: "accepted" | "changes_requested", note = "", allowUntested = false): Promise<TapdCodexJob> {
-  return invoke<TapdCodexJob>("review_tapd_codex_job", { review: { id, decision, note, allowUntested } });
+export async function retryTapdReviewSteps(id: string): Promise<TapdCodexJob> {
+  return invoke<TapdCodexJob>("retry_tapd_review_steps", { id });
 }
 
-export async function getTokenSummary(): Promise<TokenSummary> {
-  return invoke<TokenSummary>("token_summary");
+export async function reviewTapdCodexJob(
+  id: string, decision: "accepted" | "changes_requested", note = "", allowUntested = false, verifyOnly = false, expectedStatus?: string,
+): Promise<TapdCodexJob> {
+  return invoke<TapdCodexJob>("review_tapd_codex_job", { review: { id, decision, note, allowUntested, verifyOnly, expectedStatus } });
 }
 
-export async function listConversationMetrics(limit = 50): Promise<ConversationMetric[]> {
-  return invoke<ConversationMetric[]>("list_conversation_metrics", { limit });
+export function getTokenAnalysis(project?:string, syncProfiles=false) {
+  return invoke<{
+    summary:TokenSummary;
+    conversations:ConversationMetric[];
+    trend:TokenTrendPoint[];
+    projects:ProjectTokenMetric[];
+    models:ModelTokenMetric[];
+  }>("token_analysis",{project,syncProfiles});
+}
+
+export async function getTokenSummary(project?:string): Promise<TokenSummary> {
+  return invoke<TokenSummary>("token_summary",{ project });
+}
+
+export async function listConversationMetrics(limit = 50, conversationId?: string, project?:string): Promise<ConversationMetric[]> {
+  return invoke<ConversationMetric[]>("list_conversation_metrics", { limit, conversationId, project });
 }
 
 export async function setConversationProject(id: string, project?: string): Promise<void> {
   await invoke("set_conversation_project", { id, project });
 }
 
-export async function getTokenTrend(days = 14): Promise<TokenTrendPoint[]> {
-  return invoke<TokenTrendPoint[]>("token_trend", { days });
+export async function getTokenTrend(days = 14, project?:string): Promise<TokenTrendPoint[]> {
+  return invoke<TokenTrendPoint[]>("token_trend", { days, project });
 }
 
 export async function getProjectTokenMetrics(): Promise<ProjectTokenMetric[]> {
   return invoke<ProjectTokenMetric[]>("project_token_metrics");
 }
 
-export async function getModelTokenMetrics(): Promise<ModelTokenMetric[]> {
-  return invoke<ModelTokenMetric[]>("model_token_metrics");
+export async function getModelTokenMetrics(project?:string): Promise<ModelTokenMetric[]> {
+  return invoke<ModelTokenMetric[]>("model_token_metrics",{ project });
 }
 
-export async function searchWorkspace(query: string): Promise<WorkspaceSearchResult[]> {
-  return invoke<WorkspaceSearchResult[]>("search_workspace", { query });
+export async function searchWorkspace(query: string, kind="", offset=0): Promise<WorkspaceSearchResult[]> {
+  return invoke<WorkspaceSearchResult[]>("search_workspace", { query, kind, offset });
 }
 
 export async function syncTaskSuggestions(): Promise<SuggestionSyncSummary> {
@@ -2013,36 +2157,62 @@ export async function updateContentStatus(id: string, status: ContentIdea["statu
   await invoke("update_content_status", { id, status });
 }
 
-export async function listReports(): Promise<ReportRecord[]> {
-  return invoke<ReportRecord[]>("list_reports");
+export interface ReportListQuery {
+  id?: string;
+  dashboardDate?: string;
+  startDate?: string;
+  endDate?: string;
+  project?: string;
+  directory?: boolean;
+  metadataOnly?: boolean;
+  keyword?: string;
+}
+export async function listReports(query?:ReportListQuery): Promise<ReportRecord[]> {
+  return invoke<ReportRecord[]>("list_reports",{query});
 }
 
 export async function getReportSources(reportId: string): Promise<ReportSource[]> {
   return invoke<ReportSource[]>("report_sources", { reportId });
 }
 
-export async function generateReport(reportType: ReportRecord["reportType"], referenceDate: string): Promise<ReportRecord> {
-  return invoke<ReportRecord>("generate_report", { reportType, referenceDate });
+export type ReportSnapshot = Pick<ReportRecord,"title"|"contentMarkdown"|"aiSummary"|"updatedAt">;
+export interface ReportEditorData {
+  report: ReportRecord;
+  draft?: ReportSnapshot | null;
+  candidate?: ReportSnapshot | null;
+  versions: ReportSnapshot[];
+}
+
+export function reportEditorData(id:string) {
+  return invoke<ReportEditorData>("report_editor_data",{ id });
+}
+
+export function saveReportDraft(id:string,draft:ReportSnapshot|null) {
+  return invoke<void>("save_report_draft",{id,draft});
+}
+
+export async function generateReport(reportType: ReportRecord["reportType"], referenceDate: string, project?: string): Promise<ReportRecord> {
+  return invoke<ReportRecord>("generate_report", { reportType, referenceDate, project });
 }
 
 export async function backfillHistoricalReports(): Promise<HistoricalReportSummary> {
   return invoke<HistoricalReportSummary>("backfill_historical_reports");
 }
 
-export async function getDailyActivity(startDate: string, endDate: string): Promise<DailyActivity[]> {
-  return invoke<DailyActivity[]>("daily_activity", { startDate, endDate });
+export async function getDailyActivity(startDate: string, endDate: string, project?:string, refresh=true): Promise<DailyActivity[]> {
+  return invoke<DailyActivity[]>("daily_activity", { startDate, endDate, project, refresh });
 }
 
 export async function getHistoryCoverage(): Promise<HistoryCoverage> {
   return invoke<HistoryCoverage>("history_coverage");
 }
 
-export async function saveReport(report: ReportRecord): Promise<ReportRecord> {
-  return invoke<ReportRecord>("save_report", { report });
+export async function saveReport(report: ReportRecord, reviewed?: string): Promise<ReportRecord> {
+  return invoke<ReportRecord>("save_report", { report, reviewed });
 }
 
-export async function setReportLocked(id: string, locked: boolean): Promise<void> {
-  await invoke("set_report_locked", { id, locked });
+export async function setReportLocked(id:string,locked:boolean,expected?:string):Promise<ReportRecord> {
+  return invoke<ReportRecord>("set_report_locked",{id,locked,expected});
 }
 
 export async function listKnowledge(): Promise<KnowledgeItem[]> {
@@ -2085,8 +2255,12 @@ export async function clearDeepSeekKey(): Promise<void> {
   await invoke("clear_deepseek_key");
 }
 
-export async function testDeepSeek(): Promise<string> {
-  return invoke<string>("test_deepseek");
+export async function saveAiModels(models:AiFeatureModels): Promise<AiFeatureModels> {
+  return invoke<AiFeatureModels>("save_ai_models", {models});
+}
+
+export async function testDeepSeek(model?:string): Promise<string> {
+  return invoke<string>("test_deepseek", {model});
 }
 
 export interface GomokuAiMove { index: number | null; model: string; notice?: string | null }
@@ -2106,8 +2280,8 @@ export async function summarizeReportWithAi(id: string): Promise<string> {
   return invoke<string>("refine_report_with_ai", { id });
 }
 
-export async function askKnowledge(question: string): Promise<KnowledgeAnswer> {
-  return invoke<KnowledgeAnswer>("ask_knowledge", { question });
+export async function askKnowledge(question: string, project?: string): Promise<KnowledgeAnswer> {
+  return invoke<KnowledgeAnswer>("ask_knowledge", { question, project });
 }
 
 export async function listTestProjects(): Promise<TestProject[]> {
@@ -2118,6 +2292,10 @@ export async function getTestProject(projectPath: string): Promise<TestProject> 
   return invoke<TestProject>("get_test_project", { projectPath });
 }
 
+export function syncDynamicTestMenus(projectPath: string, source: string) {
+  return invoke<number>("sync_dynamic_test_menus", { projectPath, source });
+}
+
 export async function listTestMenus(projectPath?: string): Promise<TestMenu[]> {
   return invoke<TestMenu[]>("list_test_menus", { projectPath: projectPath || null });
 }
@@ -2126,8 +2304,8 @@ export async function recommendTestsFromGit(projectPath?: string): Promise<TestR
   return invoke<TestRecommendation[]>("recommend_tests_from_git", { projectPath: projectPath || null });
 }
 
-export async function listTestRuns(menuId?: string, projectPath?: string, summary = false): Promise<TestRun[]> {
-  return invoke<TestRun[]>("list_test_runs", { menuId, projectPath: projectPath || null, ...(summary ? { summary:true } : {}) });
+export async function listTestRuns(menuId?: string, projectPath?: string, summary = false, compact = false): Promise<TestRun[]> {
+  return invoke<TestRun[]>("list_test_runs", { menuId, projectPath: projectPath || null, ...(compact ? { compact:true } : {}), ...(summary ? { summary:true } : {}) });
 }
 
 export async function readTestReport(path: string): Promise<string> {
@@ -2278,8 +2456,8 @@ export async function listWorkSessions(startDate: string, endDate: string, refre
   return invoke<WorkSession[]>("list_work_sessions", { startDate, endDate, refresh });
 }
 
-export async function getWorkSummary(startDate: string, endDate: string, refresh = true): Promise<WorkSummary> {
-  return invoke<WorkSummary>("work_summary", { startDate, endDate, refresh });
+export async function getWorkSummary(startDate: string, endDate: string, refresh = true, project?:string): Promise<WorkSummary> {
+  return invoke<WorkSummary>("work_summary", { startDate, endDate, refresh, project });
 }
 
 export async function saveWorkSession(session: WorkSession): Promise<WorkSession> {

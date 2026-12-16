@@ -1,4 +1,6 @@
 use crate::database::DatabaseState;
+pub mod catalog;
+mod export;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use keyring::Entry;
@@ -70,6 +72,10 @@ pub struct ApiEndpointFilter {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiEndpointSummary {
+    pub remote_id: String,
+    pub module_id: String,
+    pub field_match: String,
+    pub changed: bool,
     pub id: String,
     pub source_id: String,
     pub operation_id: String,
@@ -182,6 +188,7 @@ pub struct ApiTestParameterValue {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiTagExport {
+    pub parts: usize,
     pub source_id: String,
     pub tag_path: String,
     pub openapi_url: String,
@@ -226,6 +233,10 @@ struct SourceRow {
 
 #[derive(Debug, Clone)]
 struct ParsedEndpoint {
+    remote_id: String,
+    unambiguous: bool,
+    unique_remote: bool,
+    unique_title: bool,
     id: String,
     module_id: String,
     operation_id: String,
@@ -237,14 +248,19 @@ struct ParsedEndpoint {
     deprecated: bool,
     document: Value,
     document_hash: String,
-    search_text: String,
 }
 
 fn credential_entry() -> Result<Entry, String> {
+    if crate::isolated_audit() {
+        return Err("隔离审查不访问真实凭据。".into());
+    }
     Entry::new(CREDENTIAL_SERVICE, CREDENTIAL_USER).map_err(|error| error.to_string())
 }
 
 fn api_test_token_entry(source_id: &str) -> Result<Entry, String> {
+    if crate::isolated_audit() {
+        return Err("隔离审查不访问真实凭据。".into());
+    }
     Entry::new(
         CREDENTIAL_SERVICE,
         &format!("api-test-token-{}", stable_hash(source_id)),
@@ -315,20 +331,6 @@ fn stable_hash(value: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn strip_apifox_extensions(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => Value::Object(
-            object
-                .iter()
-                .filter(|(key, _)| !key.to_ascii_lowercase().starts_with("x-apifox-"))
-                .map(|(key, child)| (key.clone(), strip_apifox_extensions(child)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(strip_apifox_extensions).collect()),
-        _ => value.clone(),
-    }
-}
-
 fn source_id(external_project_id: &str) -> String {
     format!("api-source-{}", stable_hash(external_project_id))
 }
@@ -354,10 +356,6 @@ fn valid_external_project_id(value: &str) -> bool {
 #[tauri::command]
 pub fn list_api_sources(state: tauri::State<'_, DatabaseState>) -> Result<Vec<ApiSource>, String> {
     let connection = state.connect()?;
-    connection.execute(
-        "UPDATE api_sources SET sync_status=CASE WHEN last_synced_at IS NULL THEN 'error' ELSE 'stale' END,last_error=CASE WHEN last_error='' THEN '上次同步未正常完成。' ELSE last_error END WHERE sync_status='syncing'",
-        [],
-    ).map_err(|error| error.to_string())?;
     let mut statement = connection.prepare(
         "SELECT id,project_profile_id,external_project_id,apifox_project_name,document_title,openapi_version,sync_status,endpoint_count,last_synced_at,last_error,created_at,updated_at
          FROM api_sources
@@ -408,6 +406,21 @@ fn save_api_source_record(
         return Err("Apifox 项目 ID 只能包含字母、数字、短横线或下划线。".into());
     }
     let connection = state.connect()?;
+    if !source.id.trim().is_empty() {
+        let previous: Option<String> = connection
+            .query_row(
+                "SELECT external_project_id FROM api_sources WHERE id=?1",
+                [source.id.trim()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if previous.as_deref() != Some(external_id) {
+            return Err(
+                "更换 Apifox 项目 ID 请新增来源，原项目的文档、测试地址与凭据不会转移。".into(),
+            );
+        }
+    }
     if source.id.trim().is_empty() {
         let exists = connection
             .query_row(
@@ -459,6 +472,17 @@ pub fn remove_api_source(
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
+    let busy = transaction
+        .query_row(
+            "SELECT sync_status='syncing' FROM api_sources WHERE id=?1",
+            [&source_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if busy == Some(true) {
+        return Err("正在同步，请等同步结束后再移除来源。".into());
+    }
     transaction
         .execute("DELETE FROM api_endpoints WHERE source_id=?1", [&source_id])
         .map_err(|error| error.to_string())?;
@@ -504,13 +528,6 @@ fn export_payload() -> Value {
     })
 }
 
-fn fetch_project_documents(
-    project_id: &str,
-    token: &str,
-) -> Result<Vec<(String, String, Value)>, String> {
-    fetch_project_documents_from("https://api.apifox.com", project_id, token)
-}
-
 fn fetch_project_documents_from(
     host: &str,
     project_id: &str,
@@ -519,6 +536,7 @@ fn fetch_project_documents_from(
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("创建 Apifox 请求失败：{error}"))?;
     let catalog = client
@@ -558,8 +576,8 @@ fn fetch_project_documents_from(
         let (doc, size) = fetch_openapi(&client, host, project_id, token, &payload)
             .map_err(|e| format!("模块“{name}”同步失败：{e}"))?;
         total += size;
-        if total > MAX_OPENAPI_BYTES {
-            return Err("项目的模块文档合计超过 32 MB，已保留原缓存。".into());
+        if total > 4 * MAX_OPENAPI_BYTES {
+            return Err("兼容导出总量超过 128 MB，请使用具备接口清单权限的账号。".into());
         }
         let is_default =
             modules.len() == 1 || module["isDefault"].as_bool().unwrap_or(name == "默认模块");
@@ -570,7 +588,7 @@ fn fetch_project_documents_from(
                 id.to_string()
             },
             name.to_owned(),
-            strip_apifox_extensions(&doc),
+            sanitize_openapi_export(&doc, "", false),
         ));
     }
     Ok(docs)
@@ -591,14 +609,14 @@ fn fetch_openapi(
         .bearer_auth(token)
         .json(payload)
         .send()
-        .map_err(|error| format!("无法连接 Apifox：{error}"))?;
+        .map_err(|_| "无法连接 Apifox，请检查网络后重试。".to_string())?;
     let status = response.status();
     if !status.is_success() {
         return Err(match status.as_u16() {
-            401 => "Apifox 令牌无效或已过期，请在设置中重新保存。".into(),
-            403 => "当前 Apifox 账号没有该项目的导出权限。".into(),
-            404 => "未找到 Apifox 项目，请检查项目 ID。".into(),
-            429 => "Apifox 请求过于频繁，请稍后再同步。".into(),
+            401 => "HTTP 401 · Apifox 令牌无效或已过期，请在设置中重新保存。".into(),
+            403 => "HTTP 403 · 当前 Apifox 账号没有该项目的导出权限。".into(),
+            404 => "HTTP 404 · 未找到 Apifox 项目，请检查项目 ID。".into(),
+            429 => "HTTP 429 · Apifox 请求过于频繁，请稍后再同步。".into(),
             value => format!("Apifox 导出接口返回 HTTP {value}。"),
         });
     }
@@ -608,15 +626,17 @@ fn fetch_openapi(
     {
         return Err("Apifox OpenAPI 文档超过 32 MB，为避免占用过多本机内存已停止同步。".into());
     }
-    let bytes = response
-        .bytes()
-        .map_err(|error| format!("读取 Apifox OpenAPI 文档失败：{error}"))?;
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_OPENAPI_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "读取 Apifox OpenAPI 文档失败。".to_string())?;
     if bytes.len() as u64 > MAX_OPENAPI_BYTES {
         return Err("Apifox OpenAPI 文档超过 32 MB，为避免占用过多本机内存已停止同步。".into());
     }
     serde_json::from_slice::<Value>(&bytes)
         .map(|doc| (doc, bytes.len() as u64))
-        .map_err(|error| format!("Apifox 返回的 OpenAPI JSON 无法解析：{error}"))
+        .map_err(|_| "Apifox 返回的 OpenAPI JSON 无法解析。".to_string())
 }
 
 fn resolve_value(
@@ -778,17 +798,11 @@ fn parse_openapi(
             );
             let document = Value::Object(document);
             let serialized = serde_json::to_string(&document).map_err(|error| error.to_string())?;
-            let search_text = format!(
-                "{} {} {} {} {} {}",
-                method,
-                path,
-                title,
-                description,
-                operation_id,
-                tags.join(" ")
-            )
-            .to_lowercase();
             endpoints.push(ParsedEndpoint {
+                remote_id: String::new(),
+                unambiguous: false,
+                unique_title: false,
+                unique_remote: false,
                 id: endpoint_id(source_id, method, path),
                 module_id: String::new(),
                 operation_id,
@@ -800,7 +814,6 @@ fn parse_openapi(
                 deprecated,
                 document_hash: stable_hash(&serialized),
                 document,
-                search_text,
             });
         }
     }
@@ -915,135 +928,73 @@ fn parse_project_documents(
     ))
 }
 
-fn sync_source(state: &DatabaseState, source: &SourceRow) -> Result<ApiSyncSummary, String> {
-    state
-        .connect()?
-        .execute(
-            "UPDATE api_sources SET sync_status='syncing',last_error='',updated_at=?2 WHERE id=?1",
-            params![source.id, Utc::now().to_rfc3339()],
-        )
-        .map_err(|error| error.to_string())?;
-    let token = access_token()?;
-    let documents = fetch_project_documents(&source.external_project_id, &token)?;
-    let (root, document_title, version, endpoints) =
-        parse_project_documents(documents, &source.id)?;
-    let now = Utc::now().to_rfc3339();
-    let content_hash =
-        stable_hash(&serde_json::to_string(&root).map_err(|error| error.to_string())?);
-    let mut connection = state.connect()?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| error.to_string())?;
-    let existing = {
-        let mut statement = transaction
-            .prepare("SELECT id,document_hash,is_favorite FROM api_endpoints WHERE source_id=?1")
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([&source.id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    (row.get::<_, String>(1)?, row.get::<_, bool>(2)?),
-                ))
-            })
-            .map_err(|error| error.to_string())?;
-        rows.collect::<Result<HashMap<_, _>, _>>()
-            .map_err(|error| error.to_string())?
-    };
-    let current_ids = endpoints
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect::<HashSet<_>>();
-    let added = endpoints
-        .iter()
-        .filter(|item| !existing.contains_key(&item.id))
-        .count();
-    let updated = endpoints
-        .iter()
-        .filter(|item| {
-            existing
-                .get(&item.id)
-                .is_some_and(|(hash, _)| hash != &item.document_hash)
-        })
-        .count();
-    let removed = existing
-        .keys()
-        .filter(|id| !current_ids.contains(id.as_str()))
-        .count();
-    transaction
-        .execute("DELETE FROM api_endpoints WHERE source_id=?1", [&source.id])
-        .map_err(|error| error.to_string())?;
-    for endpoint in &endpoints {
-        transaction.execute(
-            "INSERT INTO api_endpoints(id,source_id,operation_id,method,path,title,description,tags_json,deprecated,document_json,document_hash,search_text,is_favorite,updated_at,module_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-            params![endpoint.id,source.id,endpoint.operation_id,endpoint.method,endpoint.path,endpoint.title,endpoint.description,serde_json::to_string(&endpoint.tags).map_err(|error| error.to_string())?,endpoint.deprecated,serde_json::to_string(&endpoint.document).map_err(|error| error.to_string())?,endpoint.document_hash,endpoint.search_text,existing.get(&endpoint.id).map(|(_,favorite)|*favorite).unwrap_or(false),now,endpoint.module_id],
-        ).map_err(|error| error.to_string())?;
+fn sync_source(
+    state: &DatabaseState,
+    source: &SourceRow,
+    selection: &catalog::Selection,
+) -> Result<ApiSyncSummary, String> {
+    let started=state.connect()?.execute(
+        "UPDATE api_sources SET sync_status='syncing',last_error='',updated_at=?2 WHERE id=?1 AND sync_status<>'syncing'",
+        params![source.id,Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;
+    if started == 0 {
+        return Err("项目正在同步或已移除，请稍后刷新。".into());
     }
-    transaction.execute(
-        "UPDATE api_sources SET document_title=?2,openapi_version=?3,sync_status='ready',endpoint_count=?4,content_hash=?5,openapi_document_json=?6,last_synced_at=?7,last_error='',updated_at=?7 WHERE id=?1",
-        params![source.id,document_title,version,endpoints.len() as i64,content_hash,serde_json::to_string(&root).map_err(|error| error.to_string())?,now],
-    ).map_err(|error| error.to_string())?;
-    transaction.commit().map_err(|error| error.to_string())?;
-    Ok(ApiSyncSummary {
-        source_id: source.id.clone(),
-        project_name: source.apifox_project_name.clone(),
-        status: "ready".into(),
-        added,
-        updated,
-        removed,
-        total: endpoints.len(),
-        synced_at: Some(now),
-        error: String::new(),
-    })
+    let result = catalog::sync(state, source, selection);
+    if let Err(error) = &result {
+        mark_sync_failure(state, source, error);
+    }
+    result
 }
 
 #[tauri::command]
-pub fn sync_api_source(
+pub async fn sync_api_source(
     state: tauri::State<'_, DatabaseState>,
     source_id: String,
+    selection: Option<catalog::Selection>,
 ) -> Result<ApiSyncSummary, String> {
-    let source = source_row(&state, &source_id)?;
-    match sync_source(&state, &source) {
-        Ok(summary) => Ok(summary),
-        Err(error) => {
-            mark_sync_failure(&state, &source, &error);
-            Err(error)
-        }
-    }
+    let db = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = source_row(&db, &source_id)?;
+        sync_source(&db, &source, &selection.unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn sync_all_api_sources(
+pub async fn sync_all_api_sources(
     state: tauri::State<'_, DatabaseState>,
 ) -> Result<Vec<ApiSyncSummary>, String> {
-    let sources = list_api_sources(state.clone())?;
-    let mut summaries = Vec::new();
-    for item in sources {
-        let source = source_row(&state, &item.id)?;
-        match sync_source(&state, &source) {
-            Ok(summary) => summaries.push(summary),
-            Err(error) => {
-                mark_sync_failure(&state, &source, &error);
-                summaries.push(ApiSyncSummary {
-                    source_id: source.id,
-                    project_name: source.apifox_project_name,
-                    status: if source.last_synced_at.is_some() {
+    let db = state.inner().clone();
+    let sources = list_api_sources(state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut results = Vec::new();
+        for item in sources {
+            let result = source_row(&db, &item.id)
+                .and_then(|source| sync_source(&db, &source, &catalog::Selection::default()));
+            results.push(result.unwrap_or_else(|error| {
+                ApiSyncSummary {
+                    source_id: item.id,
+                    project_name: item.apifox_project_name,
+                    status: if item.last_synced_at.is_some() {
                         "stale"
                     } else {
                         "error"
                     }
-                    .into(),
+                    .to_owned(),
                     added: 0,
                     updated: 0,
                     removed: 0,
-                    total: 0,
-                    synced_at: source.last_synced_at,
+                    total: item.endpoint_count as usize,
+                    synced_at: item.last_synced_at,
                     error,
-                });
-            }
+                }
+            }));
         }
-    }
-    Ok(summaries)
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn tags_from_json(value: String) -> Vec<String> {
@@ -1051,8 +1002,19 @@ fn tags_from_json(value: String) -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn list_api_endpoints(
+pub async fn list_api_endpoints(
     state: tauri::State<'_, DatabaseState>,
+    source_id: String,
+    filter: Option<ApiEndpointFilter>,
+) -> Result<Vec<ApiEndpointSummary>, String> {
+    let db = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || matching_endpoints(&db, source_id, filter))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn matching_endpoints(
+    state: &DatabaseState,
     source_id: String,
     filter: Option<ApiEndpointFilter>,
 ) -> Result<Vec<ApiEndpointSummary>, String> {
@@ -1062,13 +1024,19 @@ pub fn list_api_endpoints(
     let tag = filter.tag.trim().to_lowercase();
     let connection = state.connect()?;
     let mut statement = connection.prepare(
-        "SELECT id,source_id,operation_id,method,path,title,description,tags_json,deprecated,is_favorite,updated_at,search_text,document_hash FROM api_endpoints WHERE source_id=?1 ORDER BY path,method",
+        "SELECT id,source_id,operation_id,method,path,title,description,tags_json,deprecated,is_favorite,updated_at,CASE WHEN ?2='' THEN '' ELSE search_text END,document_hash,remote_id,module_id,
+         EXISTS(SELECT 1 FROM api_changes c WHERE c.endpoint_id=e.id AND c.kind='updated')
+         FROM api_endpoints e WHERE (source_id=?1 OR (?1='' AND ?2<>'')) ORDER BY source_id,path,method,title,id",
     ).map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map([source_id], |row| {
+        .query_map(params![source_id, needle], |row| {
             let tags = tags_from_json(row.get(7)?);
             Ok((
                 ApiEndpointSummary {
+                    remote_id: row.get(13)?,
+                    module_id: row.get(14)?,
+                    field_match: String::new(),
+                    changed: row.get(15)?,
                     id: row.get(0)?,
                     source_id: row.get(1)?,
                     operation_id: row.get(2)?,
@@ -1088,9 +1056,24 @@ pub fn list_api_endpoints(
         .map_err(|error| error.to_string())?;
     let mut result = Vec::new();
     for row in rows {
-        let (item, search_text) = row.map_err(|error| error.to_string())?;
-        if !needle.is_empty() && !search_text.contains(&needle) {
-            continue;
+        let (mut item, search_text) = row.map_err(|error| error.to_string())?;
+        if !needle.is_empty() {
+            let haystack = search_text.to_lowercase();
+            if !needle.split_whitespace().all(|key| haystack.contains(key)) {
+                continue;
+            }
+            item.field_match = search_text
+                .lines()
+                .skip(1)
+                .find(|line| {
+                    needle
+                        .split_whitespace()
+                        .any(|part| line.to_lowercase().contains(part))
+                })
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect();
         }
         if !method.is_empty() && item.method != method {
             continue;
@@ -1111,13 +1094,13 @@ pub fn list_api_endpoints(
 
 fn endpoint_detail(state: &DatabaseState, endpoint_id: &str) -> Result<ApiEndpointDetail, String> {
     state.connect()?.query_row(
-        "SELECT e.id,e.source_id,e.operation_id,e.method,e.path,e.title,e.description,e.tags_json,e.deprecated,e.is_favorite,e.updated_at,s.external_project_id,COALESCE(NULLIF(s.apifox_project_name,''),NULLIF(s.document_title,''),'Apifox ' || s.external_project_id),s.document_title,s.openapi_version,s.last_synced_at,e.document_json,e.document_hash
+        "SELECT e.id,e.source_id,e.operation_id,e.method,e.path,e.title,e.description,e.tags_json,e.deprecated,e.is_favorite,e.updated_at,s.external_project_id,COALESCE(NULLIF(s.apifox_project_name,''),NULLIF(s.document_title,''),'Apifox ' || s.external_project_id),s.document_title,s.openapi_version,s.last_synced_at,e.document_json,e.document_hash,e.remote_id,e.module_id,EXISTS(SELECT 1 FROM api_changes c WHERE c.endpoint_id=e.id AND c.kind='updated')
          FROM api_endpoints e JOIN api_sources s ON s.id=e.source_id WHERE e.id=?1",
         [endpoint_id],
         |row| {
             let raw: String = row.get(16)?;
             Ok(ApiEndpointDetail {
-                summary: ApiEndpointSummary { id:row.get(0)?,source_id:row.get(1)?,operation_id:row.get(2)?,method:row.get(3)?,path:row.get(4)?,title:row.get(5)?,description:row.get(6)?,tags:tags_from_json(row.get(7)?),deprecated:row.get(8)?,favorite:row.get(9)?,updated_at:row.get(10)?,document_hash:row.get(17)? },
+                summary: ApiEndpointSummary {changed:row.get(20)?, remote_id:row.get(18)?,module_id:row.get(19)?,field_match:String::new(),id:row.get(0)?,source_id:row.get(1)?,operation_id:row.get(2)?,method:row.get(3)?,path:row.get(4)?,title:row.get(5)?,description:row.get(6)?,tags:tags_from_json(row.get(7)?),deprecated:row.get(8)?,favorite:row.get(9)?,updated_at:row.get(10)?,document_hash:row.get(17)? },
                 external_project_id:row.get(11)?,apifox_project_name:row.get(12)?,document_title:row.get(13)?,openapi_version:row.get(14)?,last_synced_at:row.get(15)?,document:serde_json::from_str(&raw).unwrap_or_else(|_| json!({})),
             })
         },
@@ -1209,33 +1192,45 @@ fn sanitized_document_url(value: &str) -> String {
 }
 
 #[tauri::command]
-pub fn get_api_tag_export(
+pub async fn get_api_tag_export(
     state: tauri::State<'_, DatabaseState>,
     server: tauri::State<'_, ApiExportServerState>,
     source_id: String,
     tag_path: String,
 ) -> Result<ApiTagExport, String> {
-    let source_id = source_id.trim();
-    let tag_path = normalized_tag(&tag_path);
-    if tag_path.is_empty() || tag_path.len() > 500 {
-        return Err("接口标签无效。".into());
-    }
-    let count = tag_endpoint_count(&state, source_id, &tag_path)?;
-    if count == 0 {
-        return Err("该标签下没有可导出的接口。".into());
-    }
-    // 旧版本只缓存接口详情；生成本地 URL 前先确认完整根文档已经通过新版本同步。
-    build_tag_openapi(&state, source_id, &tag_path, "3.0")?;
-    if !server.error.is_empty() {
-        return Err(server.error.clone());
-    }
-    Ok(ApiTagExport {
-        source_id: source_id.to_string(),
-        tag_path: tag_path.clone(),
-        openapi_url: tag_export_url(&server.base_url, source_id, &tag_path),
-        endpoint_count: count,
-        available: true,
+    let state = state.inner().clone();
+    let server = server.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let source_id = source_id.trim();
+        let tag_path = normalized_tag(&tag_path);
+        if tag_path.is_empty() || tag_path.len() > 500 {
+            return Err("接口标签无效。".into());
+        }
+        let count = tag_endpoint_count(&state, source_id, &tag_path)?;
+        if count == 0 {
+            return Err("该标签下没有可导出的接口。".into());
+        }
+        // 旧版本只缓存接口详情；生成本地 URL 前先确认完整根文档已经通过新版本同步。
+        let (parts, doc) = catalog::tag_parts(&state, source_id, &tag_path, 1)?;
+        if let Some(doc) = doc {
+            build_tag_openapi_document(doc, &tag_path, "3.0")?;
+        } else {
+            build_tag_openapi(&state, source_id, &tag_path, "3.0")?;
+        }
+        if !server.error.is_empty() {
+            return Err(server.error.clone());
+        }
+        Ok(ApiTagExport {
+            parts: parts.max(1),
+            source_id: source_id.to_string(),
+            tag_path: tag_path.clone(),
+            openapi_url: tag_export_url(&server.base_url, source_id, &tag_path),
+            endpoint_count: count,
+            available: true,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn sanitize_openapi_export(value: &Value, field_name: &str, in_properties: bool) -> Value {
@@ -1266,7 +1261,15 @@ fn sanitize_openapi_export(value: &Value, field_name: &str, in_properties: bool)
                                 .map(Value::String)
                                 .unwrap_or_else(|| sanitize_openapi_export(child, key, false))
                         } else {
-                            sanitize_openapi_export(child, key, key == "properties")
+                            sanitize_openapi_export(
+                                child,
+                                if matches!(key.as_str(), "schema" | "items") {
+                                    effective_name
+                                } else {
+                                    key
+                                },
+                                key == "properties",
+                            )
                         };
                         (key.clone(), value)
                     })
@@ -1564,13 +1567,39 @@ fn write_http_response(stream: &mut TcpStream, status: &str, body: &[u8]) -> std
     stream.shutdown(Shutdown::Write)
 }
 
+fn read_export_request(stream: &mut impl Read) -> Option<String> {
+    // TCP 可能将同一请求拆为多段，收到完整请求头才解析路径。
+    let mut buffer = [0_u8; 16384];
+    let mut size = 0;
+    let started = std::time::Instant::now();
+    while size < buffer.len() && started.elapsed() < Duration::from_secs(5) {
+        let n = stream.read(&mut buffer[size..]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let from = size.saturating_sub(3);
+        size += n;
+        let received = &buffer[from..size];
+        if received.windows(4).any(|s| s == b"\r\n\r\n")
+            || received.windows(2).any(|s| s == b"\n\n")
+        {
+            return Some(String::from_utf8_lossy(&buffer[..size]).into_owned());
+        }
+    }
+    None
+}
+
 fn serve_export_request(state: &DatabaseState, mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let mut buffer = [0_u8; 8192];
-    let Ok(size) = stream.read(&mut buffer) else {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let Some(request) = read_export_request(&mut stream) else {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"incomplete headers"}"#,
+        );
         return;
     };
-    let request = String::from_utf8_lossy(&buffer[..size]);
     let Some(request_line) = request.lines().next() else {
         return;
     };
@@ -1619,7 +1648,29 @@ fn serve_export_request(state: &DatabaseState, mut stream: TcpStream) {
         );
         return;
     }
-    match build_tag_openapi(state, route[1], &tag_path, version) {
+    let part = match query
+        .split('&')
+        .find_map(|key| key.strip_prefix("part="))
+        .unwrap_or("1")
+        .parse::<usize>()
+    {
+        Ok(number) if number > 0 => number,
+        _ => {
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"invalid part"}"#,
+            );
+            return;
+        }
+    };
+    let document =
+        catalog::tag_parts(state, route[1], &tag_path, part).and_then(|(_, root)| match root {
+            Some(doc) => build_tag_openapi_document(doc, &tag_path, version),
+            None if part != 1 => Err("接口分卷不存在。".into()),
+            None => build_tag_openapi(state, route[1], &tag_path, version),
+        });
+    match document {
         Ok(document) => {
             let body = serde_json::to_vec_pretty(&document).unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http_response(&mut stream, "200 OK", &body);
@@ -2749,6 +2800,7 @@ fn path_parameter_names(path: &str) -> Vec<String> {
     names
 }
 
+#[cfg(test)]
 fn default_code_template(source_id: &str) -> ApiCodeTemplate {
     ApiCodeTemplate {
         source_id: source_id.to_string(),
@@ -3174,6 +3226,10 @@ mod tests {
         let item = &items[0];
         let markdown = render_markdown(&ApiEndpointDetail {
             summary: ApiEndpointSummary {
+                remote_id: String::new(),
+                module_id: String::new(),
+                field_match: String::new(),
+                changed: false,
                 id: item.id.clone(),
                 source_id: "source-1".into(),
                 operation_id: item.operation_id.clone(),
@@ -3204,6 +3260,10 @@ mod tests {
     fn request_code_matches_the_expected_vue_request_wrapper_format() {
         let detail = ApiEndpointDetail {
             summary: ApiEndpointSummary {
+                remote_id: String::new(),
+                module_id: String::new(),
+                field_match: String::new(),
+                changed: false,
                 id: "endpoint-1".into(),
                 source_id: "source-1".into(),
                 operation_id: "updateCulturalActivity".into(),
@@ -3372,6 +3432,19 @@ mod tests {
     }
 
     #[test]
+    fn export_reads_fragmented_headers_without_accepting_truncation() {
+        let mut stream = std::io::Read::chain(
+            &b"GET /openapi/"[..],
+            &b"p/tag.json HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+        );
+        assert!(super::read_export_request(&mut stream)
+            .unwrap()
+            .starts_with("GET /openapi/p/tag.json"));
+        assert!(super::read_export_request(&mut &b"GET /partial HTTP/1.1\r\n"[..]).is_none());
+        assert!(super::read_export_request(&mut &vec![b'a'; 16385][..]).is_none());
+    }
+
+    #[test]
     fn local_export_http_service_returns_readable_tag_openapi_json() {
         let database_path = std::env::temp_dir().join(format!(
             "workbench-openapi-export-{}.sqlite3",
@@ -3405,11 +3478,15 @@ mod tests {
         });
         let tag = URL_SAFE_NO_PAD.encode("业务".as_bytes());
         let mut client = TcpStream::connect(address).unwrap();
-        write!(client,"GET /openapi/source-1/{tag}.json?version=3.0 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        client.write_all(b"GET /openapi/").unwrap();
+        write!(client,"source-1/{tag}.json?version=3.0 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         server.join().unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "匿名样例导出响应 {response}"
+        );
         let body = response.split("\r\n\r\n").nth(1).unwrap();
         let document: Value = serde_json::from_str(body).unwrap();
         assert_eq!(
@@ -3426,6 +3503,10 @@ mod tests {
         let item = &endpoints[0];
         let detail = ApiEndpointDetail {
             summary: ApiEndpointSummary {
+                remote_id: String::new(),
+                module_id: String::new(),
+                field_match: String::new(),
+                changed: false,
                 id: item.id.clone(),
                 source_id: "source-1".into(),
                 operation_id: item.operation_id.clone(),
@@ -3467,6 +3548,10 @@ mod tests {
     fn api_test_preparation_generates_typed_values_and_keeps_token_out_of_preview() {
         let detail = ApiEndpointDetail {
             summary: ApiEndpointSummary {
+                remote_id: String::new(),
+                module_id: String::new(),
+                field_match: String::new(),
+                changed: false,
                 id: "endpoint-1".into(),
                 source_id: "source-1".into(),
                 operation_id: "createUser".into(),

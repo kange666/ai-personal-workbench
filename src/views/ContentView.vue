@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import OperationNotice from "../components/OperationNotice.vue";
 import { useRoute, useRouter } from "vue-router";
 import { generateDailyContent, getCodexCliStatus, getContentVideoJob, isTauriRuntime, listContentIdeas, startContentVideoJob, updateContentStatus, type CodexCliStatus, type ContentIdea, type VideoJob } from "../services/backend";
 import { confirmAction } from "../utils/confirm";
@@ -7,8 +8,14 @@ import { confirmAction } from "../utils/confirm";
 const route = useRoute();
 const router = useRouter();
 const today = new Date().toLocaleDateString("sv-SE");
-const selectedDate = ref(typeof route.query.date === "string" ? route.query.date : today);
+function selectedDay(value:unknown) {
+  return typeof value==="string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(value+"T12:00:00").toLocaleDateString("sv-SE")===value ? value : today;
+}
+const selectedDate = ref(selectedDay(route.query.date));
 const contentType = ref<ContentIdea["contentType"]>(route.query.type === "reasoning" ? "reasoning" : "tech");
+let loadTurn=0;
+let jobTurn=0;
+let stopped=false;
 const ideas = ref<ContentIdea[]>([]);
 const selectedId = ref(typeof route.query.idea === "string" ? route.query.idea : "");
 const loading = ref(false);
@@ -20,7 +27,7 @@ const activeJob = ref<VideoJob | null>(null);
 const startingVideo = ref(false);
 let jobTimer = 0;
 
-const selected = computed(() => ideas.value.find(item => item.id === selectedId.value) || ideas.value[0]);
+const selected = computed(() => ideas.value.find(item => item.id === selectedId.value) || (!selectedId.value ? ideas.value[0] : undefined));
 const selectedCount = computed(() => ideas.value.filter(item => item.status === "selected" || item.status === "published").length);
 const statusLabel: Record<ContentIdea["status"], string> = { candidate: "候选", selected: "已选择", rejected: "已淘汰", published: "已发布" };
 const jobStatusLabel: Record<VideoJob["status"], string> = { queued:"等待启动", running:"Codex 制作中", finalizing:"正在验收交付", complete:"制作完成", "needs-attention":"需要补齐", failed:"执行失败" };
@@ -34,60 +41,84 @@ function fallbackIdeas(date: string): ContentIdea[] {
   return Array.from({ length: 5 }, (_, index) => ({ id: `preview-${contentType.value}-${index}`, ideaDate: date, contentType: contentType.value, category: reasoning ? ["数字规律", "称重逻辑", "空间想象", "策略博弈", "实验推理"][index] : ["AI未来", "智能硬件", "未来生活", "科技趋势", "个人科技升级"][index], title: (reasoning ? reasoningTitles : techTitles)[index], hook: reasoning ? "不只靠直觉，你能在十秒内找到唯一解法吗？" : "未来最懂你的人，可能不是人。", script: reasoning ? "题面、选项、十秒思考、唯一答案和逐步解法都会在桌面版中完整显示。" : "桌面预览模式不会写入数据。请从开发版桌面程序打开内容工坊，程序会自动生成当天 5 套完整内容。", storyboard: reasoning ? "| 时间 | 画面 | 字幕 |\n|---|---|---|\n| 0-3秒 | 馆主抛出逻辑挑战 | 你能找到规律吗？ |\n| 3-20秒 | 条件与选项依次出现 | A / B / C |\n| 20-30秒 | 倒计时 | 10秒思考 |\n| 30-45秒 | 分步演示并揭晓 | 唯一答案 |" : "| 时间 | 画面 | 字幕 |\n|---|---|---|\n| 0-3秒 | 未来科技轮廓 | 变化已经开始 |", visualPrompts: reasoning ? "二次元逻辑游戏馆、低饱和灰蓝与暗紫、数字和道具信息清晰、竖屏 9:16。" : "写实电影感、近未来、竖屏 9:16、无品牌 Logo。", editingGuide: reasoning ? "45—50秒；前3秒出题；保留思考时间；逐步演示解法并高亮唯一答案。" : "总时长 55—60 秒，前 3 秒快速建立悬念。", coverTitle: reasoning ? "你能找出答案吗？" : "提前看见未来", status: "candidate", source: "local", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }));
 }
 
-async function load() {
+async function load(fillMissing=true) {
+  const date=selectedDate.value;
+  const type=contentType.value;
+  const turn=++loadTurn;
   loading.value = true;
   error.value = "";
   try {
-    if (!isTauriRuntime()) ideas.value = fallbackIdeas(selectedDate.value);
-    else {
-      ideas.value = await listContentIdeas(selectedDate.value, contentType.value);
-      if (ideas.value.length < 5) ideas.value = await generateDailyContent(selectedDate.value, false, false, contentType.value);
+    let rows=isTauriRuntime() ? await listContentIdeas(date,type) : fallbackIdeas(date);
+    if (turn!==loadTurn) return;
+    if (isTauriRuntime() && rows.length<5 && fillMissing && !route.query.idea) {
+      rows=await generateDailyContent(date,false,false,type);
+      if (turn!==loadTurn) return;
     }
-    if (!ideas.value.some(item => item.id === selectedId.value)) selectedId.value = ideas.value[0]?.id || "";
-  } catch (cause) { error.value = String(cause); }
-  finally { loading.value = false; }
+    ideas.value=rows;
+    if(!rows.some(item=>item.id===selectedId.value)){
+      if(route.query.idea) error.value="当前日期和类型中没有找到指定的内容。";
+      else selectedId.value=rows[0]?.id||"";
+    }
+  } catch (cause) { if(turn===loadTurn)error.value=String(cause); }
+  finally { if(turn===loadTurn)loading.value=false; }
 }
 
 async function regenerate() {
   if (!isTauriRuntime()) return;
+  const source=loadTurn;
   if ((selectedCount.value > 0) && !await confirmAction({ title:"重新生成候选内容", message:"已选择的内容会保留，其余候选会重新生成。是否继续？", confirmText:"重新生成", tone:"warning" })) return;
+  if (source!==loadTurn) return;
+  const turn=++loadTurn;
   loading.value = true;
   message.value = "";
   error.value = "";
   try {
-    ideas.value = await generateDailyContent(selectedDate.value, true, contentType.value === "tech", contentType.value);
+    const rows = await generateDailyContent(selectedDate.value, true, contentType.value === "tech", contentType.value);
+    if(turn!==loadTurn)return;
+    ideas.value=rows;
     const firstNewCandidate = ideas.value.find(item => item.status === "candidate");
     selectedId.value = firstNewCandidate?.id || ideas.value[0]?.id || "";
     const candidateCount = ideas.value.filter(item => item.status === "candidate").length;
     message.value = contentType.value === "reasoning" ? `已生成 ${candidateCount} 个跨不同思维类型、带唯一答案和完整解法的新案例。` : ideas.value.some(item => item.source === "deepseek") ? `已使用 DeepSeek 生成 ${candidateCount} 套新内容。` : `未连接 DeepSeek，已使用本地方案生成 ${candidateCount} 套新内容。`;
-  } catch (cause) { error.value = String(cause); }
-  finally { loading.value = false; }
+  } catch (cause) { if(turn===loadTurn) error.value = String(cause); }
+  finally { if(turn===loadTurn) loading.value = false; }
 }
 
 async function setStatus(status: ContentIdea["status"]) {
   if (!selected.value || !isTauriRuntime()) return;
-  await updateContentStatus(selected.value.id, status);
-  selected.value.status = status;
+  const record=selected.value;
+  try { await updateContentStatus(record.id,status); } catch(cause){error.value=String(cause);return;}
+  record.status=status;
+  if(selected.value?.id!==record.id)return;
   message.value = status === "selected" ? "已加入你的待制作列表。" : status === "rejected" ? "已淘汰这条候选。" : "状态已更新。";
 }
 
 async function loadVideoJob() {
-  if (!isTauriRuntime() || !selected.value) { activeJob.value=null; return; }
-  try { activeJob.value=await getContentVideoJob(selected.value.id); }
-  catch (cause) { console.error("读取 Codex 视频任务失败", cause); }
+  const request=++jobTurn;
+  const id=selected.value?.id;
+  if (!isTauriRuntime() || !id) { activeJob.value=null; return; }
+  try {
+    const result=await getContentVideoJob(id);
+    if (request===jobTurn && id===selected.value?.id) activeJob.value=result;
+  } catch { if (request===jobTurn) error.value="视频任务状态读取失败，请重试。"; }
 }
 
 async function startCodexVideo() {
   if (!selected.value || !isTauriRuntime() || startingVideo.value || jobRunning.value) return;
   error.value=""; message.value="";
+  const item=selected.value;
   try {
     if (!cliStatus.value?.authenticated) cliStatus.value=await getCodexCliStatus();
     if (!cliStatus.value.installed || !cliStatus.value.authenticated) { error.value=cliStatus.value.message; return; }
+    if(selected.value?.id!==item.id)return;
     const skill = selected.value.contentType === "reasoning" ? "$generate-reasoning-short-video" : "$generate-tech-short-video";
     const action = activeJob.value ? "继续同一个 Codex 视频任务" : "创建新的 Codex 视频任务";
     if (!await confirmAction({ title:"启动视频制作", message:`${action}并调用 ${skill}。\n\n为正常启动 Chrome、FFmpeg、配音和截图工具，本次视频任务将使用完整本地执行权限；制作目标仍固定为该视频项目目录。完成后会发送工作台消息。是否开始？`, confirmText:"开始制作", tone:"warning" })) return;
+    if(selected.value?.id!==item.id || startingVideo.value || jobRunning.value)return;
     startingVideo.value=true;
-    activeJob.value=await startContentVideoJob(selected.value.id);
+    const result=await startContentVideoJob(item.id);
+    if(selected.value?.id!==item.id)return;
+    activeJob.value=result;
     message.value=`已启动 ${skill}，可以继续使用工作台；完成后会收到消息。`;
   } catch (cause) { error.value=String(cause); }
   finally { startingVideo.value=false; }
@@ -108,31 +139,42 @@ function choose(item: ContentIdea) {
 
 async function switchContentType(value: ContentIdea["contentType"]) {
   if (contentType.value === value) return;
-  contentType.value = value;
-  selectedId.value = "";
-  activeSection.value = "script";
-  await router.replace({ query: { date: selectedDate.value, type: value } });
-  await load();
+  await router.replace({query:{date:selectedDate.value,type:value}});
 }
 
-watch(selectedDate, async () => { await router.replace({ query: { date: selectedDate.value, type: contentType.value } }); selectedId.value = ""; await load(); });
-watch(() => route.query.idea, (id) => { if (typeof id === "string" && ideas.value.some(item => item.id === id)) selectedId.value = id; });
-watch(() => selected.value?.id, () => void loadVideoJob());
+function changeDate(value:string){
+  if (value) void router.replace({query:{date:value,type:contentType.value}});
+}
+watch(()=>[route.query.date,route.query.type,route.query.idea],()=>{
+  const date=selectedDay(route.query.date);
+  const type=route.query.type==="reasoning"?"reasoning":"tech";
+  const id=String(route.query.idea||"");
+  const changed=selectedDate.value!==date || contentType.value!==type;
+  selectedDate.value=date;
+  contentType.value=type;
+  selectedId.value=id;
+  activeSection.value="script";
+  if(changed || (id && !ideas.value.some(item=>item.id===id))){
+    ideas.value=[];
+    message.value="";
+    void load();
+  }
+});
+watch(()=>selected.value?.id,()=>{activeJob.value=null;void loadVideoJob();});
 onMounted(async () => {
   await load();
-  if (!isTauriRuntime()) return;
-  cliStatus.value=await getCodexCliStatus();
-  await loadVideoJob();
-  jobTimer=window.setInterval(() => { if (jobRunning.value) void loadVideoJob(); }, 2000);
+  if(!isTauriRuntime() || stopped)return;
+  try { cliStatus.value=await getCodexCliStatus(); } catch { error.value="Codex 状态读取失败，请稍后重试。"; }
+  if(!stopped)jobTimer=window.setInterval(()=>{if(jobRunning.value)void loadVideoJob();},2000);
 });
-onBeforeUnmount(() => window.clearInterval(jobTimer));
+onBeforeUnmount(()=>{stopped=true;loadTurn++;jobTurn++;window.clearInterval(jobTimer);});
 </script>
 
 <template>
   <div class="view content-view">
-    <header class="page-header"><div><h1>内容工坊</h1><p>{{ contentType === 'reasoning' ? '每日 5 个逻辑选题' : '每日 5 个科技选题' }}</p></div><div><input v-model="selectedDate" class="button secondary content-date" type="date"><button class="button primary" :disabled="loading" @click="regenerate">{{ loading ? '生成中…' : '✦ 重新生成 5 条' }}</button></div></header>
+    <header class="page-header"><div><h1>内容工坊</h1><p>{{ contentType === 'reasoning' ? '每日 5 个逻辑选题' : '每日 5 个科技选题' }}</p></div><div><input  :value="selectedDate" @change="changeDate(($event.target as HTMLInputElement).value)" class="button secondary content-date" type="date"><button class="button primary" :disabled="loading" @click="regenerate">{{ loading ? '生成中…' : '✦ 重新生成 5 条' }}</button></div></header>
     <nav class="content-channel-switch panel"><button :class="{ active:contentType === 'tech' }" @click="switchContentType('tech')"><b>未来科技探索</b></button><button :class="{ active:contentType === 'reasoning' }" @click="switchContentType('reasoning')"><b>逻辑思维案例</b><small>5 题</small></button></nav>
-    <p v-if="message" class="scan-message">{{ message }}</p><p v-if="error" class="scan-message error">{{ error }}</p>
+    <OperationNotice v-model:error="error" v-model:message="message" :busy="loading" :retry="()=>load(false)" />
     <section class="content-summary panel"><div><b>{{ ideas.length }}</b><span>今日候选</span></div><div><b>{{ selectedCount }}</b><span>已选择</span></div><div><b>{{ ideas.filter(item => item.status === 'rejected').length }}</b><span>已淘汰</span></div><details><summary>内容规则</summary><span>{{ contentType === 'reasoning' ? '每天覆盖不同思维类型；每题先验证唯一答案，再提供完整解法。' : '不伪装开箱或亲身体验；趋势与推测会明确表达。' }}</span></details></section>
     <section class="content-layout">
       <aside class="panel content-list"><header><b>{{ selectedDate }} 候选标题</b></header><button v-for="(item,index) in ideas" :key="item.id" :class="[item.status,{ active:selected?.id === item.id }]" @click="choose(item)"><i>{{ index + 1 }}</i><span><small>{{ item.category }} · {{ item.source === 'deepseek' ? 'AI 生成' : '本地生成' }}</small><b>{{ item.title }}</b><em>{{ statusLabel[item.status] }}</em></span></button><p v-if="!ideas.length && !loading" class="panel-empty">当天还没有候选内容。</p></aside>

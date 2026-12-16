@@ -44,6 +44,26 @@ beforeEach(() => {
 });
 afterEach(() => { wrapper?.unmount(); vi.restoreAllMocks(); applyFontSize("medium"); localStorage.clear(); });
 
+describe("AI 功能模型", () => {
+  it("用户选择的三项模型互相独立，保存只发送模型名称",async()=>{
+    mockLocalSettings();
+    const models={commit:"",report:"deepseek-sample-1",knowledge:"deepseek-sample-2"};
+    vi.mocked(backend.getAiStatus).mockResolvedValue({configured:true,source:"Windows 凭据库",model:"deepseek-default",models});
+    vi.mocked(backend.saveAiModels).mockImplementation(async value=>value);
+    await renderView();
+    await wrapper.findAll(".settings-navigation button").find(item=>item.text().includes("外部服务"))!.trigger("click");
+    const ai=wrapper.get(".ai-settings");
+    expect(ai.get('[data-model="commit"]').attributes("placeholder")).toBe("deepseek-default");
+    await ai.get('[data-model="commit"]').setValue("deepseek-sample-3");
+    await ai.get(".save-models").trigger("click");
+    await flushPromises();
+    expect(backend.saveAiModels).toHaveBeenCalledWith({...models,commit:"deepseek-sample-3"});
+    expect(backend.saveDeepSeekKey).not.toHaveBeenCalled();
+    expect(backend.testDeepSeek).not.toHaveBeenCalled();
+    expect(ai.get(".save-models").attributes("disabled")).toBeDefined();
+  });
+});
+
 describe("外观中的页面字号", () => {
   it("与主题和托盘归在外观中，并保留独立的工时设置", async () => {
     await renderView();

@@ -4,6 +4,43 @@ use std::collections::HashSet;
 
 const SUMMARY_COLUMNS: &str = "id,menu_id,project,project_path,menu_name,mode,status,started_at,finished_at,'' AS report_markdown,source_report_path,'' AS output_excerpt,substr(error_message,1,2000),'[]' AS selected_scenarios,'[]' AS scenario_results,'[]' AS artifacts,total_count,passed_count,failed_count,skipped_count,duration_ms,exit_code,'' AS environment_summary,cleanup_status";
 
+pub(super) struct MenuHistory {
+    pub(super) status: String,
+    pub(super) time: String,
+    pub(super) file: Option<String>,
+}
+
+/// 只读菜单摘要，避免给每个页面打开数据库、重复加载整份历史报告。
+pub(super) fn menu_history(
+    state: &DatabaseState,
+    name: &str,
+    path: &Path,
+) -> Result<HashMap<String, MenuHistory>, String> {
+    let connection = state.connect()?;
+    project_identity::register_project_key(&connection)?;
+    let mut query=connection.prepare(
+        "SELECT menu_id,status,coalesce(finished_at,started_at),source_report_path FROM (
+            SELECT menu_id,status,finished_at,started_at,source_report_path,
+                   row_number() OVER (PARTITION BY menu_id ORDER BY started_at DESC,id DESC) AS pos
+              FROM test_runs WHERE workspace_identity(project,project_path)=workspace_identity(?1,?2))
+         WHERE pos=1").map_err(|e|e.to_string())?;
+    let items = query
+        .query_map(params![name, display_path(path)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                MenuHistory {
+                    status: r.get(1)?,
+                    time: r.get(2)?,
+                    file: r.get(3)?,
+                },
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    items
+        .collect::<Result<HashMap<_, _>, _>>()
+        .map_err(|e| e.to_string())
+}
+
 pub(super) fn latest_run_for_project(
     state: &DatabaseState,
     menu_id: &str,
@@ -42,11 +79,22 @@ pub(super) fn latest_run_for_project(
     Ok(None)
 }
 
+#[cfg(test)]
 pub(super) fn list_runs_for_state(
     state: &DatabaseState,
     menu_id: Option<&str>,
     project_path: Option<&str>,
     summary: bool,
+) -> Result<Vec<TestRun>, String> {
+    run_history(state, menu_id, project_path, summary, summary)
+}
+
+pub(super) fn run_history(
+    state: &DatabaseState,
+    menu_id: Option<&str>,
+    project_path: Option<&str>,
+    summary: bool,
+    compact: bool,
 ) -> Result<Vec<TestRun>, String> {
     let connection = state.connect()?;
     let identities = project_identity::ProjectIdentityMap::load(&connection)?;
@@ -105,7 +153,7 @@ pub(super) fn list_runs_for_state(
     } else {
         None
     };
-    let columns = if summary {
+    let columns = if summary || compact {
         SUMMARY_COLUMNS
     } else {
         TEST_RUN_COLUMNS

@@ -1,6 +1,5 @@
 use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +8,7 @@ mod access;
 pub use access::DatabaseConnection;
 use access::{DatabaseAccess, DatabaseRestoreGuard};
 
-pub const SCHEMA_VERSION: i64 = 51;
+pub const SCHEMA_VERSION: i64 = 52;
 
 const API_ENDPOINTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS api_endpoints (
                    id TEXT PRIMARY KEY,
@@ -27,18 +26,31 @@ const API_ENDPOINTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS api_endpoints (
                    is_favorite INTEGER NOT NULL DEFAULT 0,
                    updated_at TEXT NOT NULL,
                    module_id TEXT NOT NULL DEFAULT '',
-                   UNIQUE(source_id,module_id,method,path),
+                   remote_id TEXT NOT NULL DEFAULT '',
                    FOREIGN KEY(source_id) REFERENCES api_sources(id) ON DELETE CASCADE
                  );
                  CREATE INDEX IF NOT EXISTS idx_api_endpoints_source ON api_endpoints(source_id,method,path);
                  CREATE INDEX IF NOT EXISTS idx_api_endpoints_title ON api_endpoints(title);";
 
-// 重建旧表以允许不同模块保存同方法、同路径的接口，已有 ID 和缓存原样迁移。
+// 旧版按方法和路径去重。保留原始本地 ID，首次核对清单时再绑定远端 ID。
 fn migrate_module_endpoints(connection: &Connection) -> Result<(), String> {
-    let has_module:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('api_endpoints') WHERE name='module_id')",[],|row|row.get(0)).map_err(|e|e.to_string())?;
-    if has_module {
+    let has_column = |name: &str| {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('api_endpoints') WHERE name=?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())
+    };
+    if has_column("remote_id")? {
         return Ok(());
     }
+    let module = if has_column("module_id")? {
+        "module_id"
+    } else {
+        "''"
+    };
     let tx = connection
         .unchecked_transaction()
         .map_err(|e| e.to_string())?;
@@ -46,9 +58,9 @@ fn migrate_module_endpoints(connection: &Connection) -> Result<(), String> {
         DROP INDEX IF EXISTS idx_api_endpoints_source; DROP INDEX IF EXISTS idx_api_endpoints_title;").map_err(|e|e.to_string())?;
     tx.execute_batch(API_ENDPOINTS_SCHEMA)
         .map_err(|e| e.to_string())?;
-    tx.execute_batch("INSERT INTO api_endpoints(id,source_id,operation_id,method,path,title,description,tags_json,deprecated,document_json,document_hash,search_text,is_favorite,updated_at)
-        SELECT id,source_id,operation_id,method,path,title,description,tags_json,deprecated,document_json,document_hash,search_text,is_favorite,updated_at FROM api_endpoints_before_modules;
-        DROP TABLE api_endpoints_before_modules;").map_err(|e|e.to_string())?;
+    tx.execute_batch(&format!("INSERT INTO api_endpoints(id,source_id,operation_id,method,path,title,description,tags_json,deprecated,document_json,document_hash,search_text,is_favorite,updated_at,module_id)
+        SELECT id,source_id,operation_id,method,path,title,description,tags_json,deprecated,document_json,document_hash,search_text,is_favorite,updated_at,{module} FROM api_endpoints_before_modules;
+        DROP TABLE api_endpoints_before_modules;")).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -76,6 +88,12 @@ pub struct TokenSummary {
     pub output_tokens: i64,
     pub reasoning_output_tokens: i64,
     pub total_tokens: i64,
+    pub archived_count: i64,
+    pub reset_count: i64,
+    pub undated_tokens: i64,
+    pub missing_usage: i64,
+    pub mismatch_count: i64,
+    pub unverified_tokens: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -736,7 +754,6 @@ impl DatabaseState {
                    created_at TEXT NOT NULL,
                    updated_at TEXT NOT NULL
                  );
-                 CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_period ON reports(report_type,period_start,period_end);
                  CREATE TABLE IF NOT EXISTS git_repositories (
                    path TEXT PRIMARY KEY,
                    name TEXT NOT NULL,
@@ -1328,6 +1345,8 @@ impl DatabaseState {
             "ALTER TABLE tasks ADD COLUMN end_date TEXT",
             "ALTER TABLE tasks ADD COLUMN progress INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE knowledge_items ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE token_events ADD COLUMN model TEXT",
+            "ALTER TABLE reports ADD COLUMN project TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE conversations ADD COLUMN context_used_tokens INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE conversations ADD COLUMN context_window INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE conversations ADD COLUMN source_size INTEGER NOT NULL DEFAULT 0",
@@ -1406,6 +1425,26 @@ impl DatabaseState {
         }
         migrate_api_sources_to_apifox_projects(&connection)?;
         migrate_module_endpoints(&connection)?;
+        // 旧缓存可能包含认证信息。仅清理工作台显示副本，保留原仓库配置及迁移前备份。
+        if schema_version(&connection)?.unwrap_or_default() < 52 {
+            let mut statement=connection.prepare("SELECT path,remote_url FROM repository_assets WHERE remote_url LIKE '%@%' OR instr(remote_url,'?')>0 OR instr(remote_url,'#')>0").map_err(|e|e.to_string())?;
+            let rows = statement
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            for (path, remote) in rows {
+                let public = crate::git::public_remote(&remote);
+                if public != remote {
+                    connection
+                        .execute(
+                            "UPDATE repository_assets SET remote_url=?2 WHERE path=?1",
+                            params![path, public],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         crate::project_identity::migrate_renamed_project_profiles(&connection)?;
         connection
             .execute(
@@ -1414,6 +1453,11 @@ impl DatabaseState {
             )
             .map_err(|error| error.to_string())?;
         migrate_tapd_composite_keys(&connection)?;
+        connection
+            .execute_batch(include_str!("workspace_v3.sql"))
+            .map_err(|e| e.to_string())?;
+        crate::apifox::catalog::index_legacy_fields(&connection)?;
+        crate::codex::upgrade_token_usage(&connection)?;
         connection
             .execute(
                 "UPDATE tasks SET source='conversation' WHERE source='ai'",
@@ -1549,43 +1593,143 @@ pub fn delete_task(state: tauri::State<'_, DatabaseState>, id: String) -> Result
 }
 
 #[tauri::command]
-pub fn token_summary(state: tauri::State<'_, DatabaseState>) -> Result<TokenSummary, String> {
-    let connection = state.connect()?;
+pub async fn token_summary(
+    state: tauri::State<'_, DatabaseState>,
+    project: Option<String>,
+) -> Result<TokenSummary, String> {
+    let database = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = database.connect()?;
+        token_summary_for(&db, project.as_deref().unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn token_summary_for(
+    connection: &Connection,
+    project: &str,
+) -> Result<TokenSummary, String> {
+    crate::project_identity::register_project_lookup(connection)?;
     connection.query_row(
-        "SELECT COUNT(*),(SELECT COUNT(*) FROM conversation_messages),(SELECT COUNT(DISTINCT date(event_time,'localtime')) FROM token_events WHERE event_time IS NOT NULL),COALESCE(SUM(input_tokens),0),COALESCE(SUM(cached_input_tokens),0),COALESCE(SUM(output_tokens),0),COALESCE(SUM(reasoning_output_tokens),0),COALESCE(SUM(total_tokens),0) FROM conversations",
-        [],
-        |row| Ok(TokenSummary { conversation_count: row.get(0)?, message_count: row.get(1)?, active_days: row.get(2)?, input_tokens: row.get(3)?, cached_input_tokens: row.get(4)?, output_tokens: row.get(5)?, reasoning_output_tokens: row.get(6)?, total_tokens: row.get(7)? }),
+        "WITH scoped AS MATERIALIZED (SELECT id,archived,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens
+            FROM conversations WHERE ?1='' OR workspace_project(COALESCE(NULLIF(project_override,''),cwd),COALESCE(NULLIF(project_override,''),cwd))=?1),
+        amounts AS (SELECT conversation_id,SUM(input_delta) i,SUM(cached_delta) c,SUM(output_delta) o,SUM(reasoning_delta) r,SUM(total_delta) t,
+                   SUM(is_reset) resets,SUM(CASE WHEN date(event_time,'localtime') IS NULL THEN total_delta ELSE 0 END) undated
+                FROM token_deltas WHERE conversation_id IN (SELECT id FROM scoped) GROUP BY conversation_id),
+        checked AS (SELECT s.*,a.*,
+                   CASE WHEN a.t IS NULL AND s.total_tokens>0 AND NOT EXISTS(
+                       SELECT 1 FROM token_events WHERE conversation_id=s.id AND total_tokens>0) THEN 1 ELSE 0 END AS unverified
+                FROM scoped s LEFT JOIN amounts a ON s.id=a.conversation_id)
+         SELECT COUNT(*),(SELECT COUNT(*) FROM conversation_messages WHERE conversation_id IN (SELECT id FROM scoped)),
+            (SELECT COUNT(DISTINCT date(event_time,'localtime')) FROM token_deltas WHERE conversation_id IN (SELECT id FROM scoped)),
+            COALESCE(SUM(input_tokens),0),COALESCE(SUM(cached_input_tokens),0),COALESCE(SUM(output_tokens),0),
+            COALESCE(SUM(reasoning_output_tokens),0),COALESCE(SUM(total_tokens),0),COALESCE(SUM(archived),0),
+            COALESCE(SUM(resets),0),COALESCE(SUM(undated),0),COALESCE(SUM(total_tokens=0 AND t IS NULL),0),
+            COALESCE(SUM(unverified=0 AND (input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens)<>
+                (COALESCE(i,0),COALESCE(c,0),COALESCE(o,0),COALESCE(r,0),COALESCE(t,0))),0),
+            COALESCE(SUM(total_tokens*unverified),0) FROM checked",
+        [project],
+        |row| Ok(TokenSummary { conversation_count: row.get(0)?, message_count: row.get(1)?, active_days: row.get(2)?, input_tokens: row.get(3)?, cached_input_tokens: row.get(4)?, output_tokens: row.get(5)?, reasoning_output_tokens: row.get(6)?, total_tokens: row.get(7)?,archived_count:row.get(8)?,reset_count:row.get(9)?,undated_tokens:row.get(10)?,missing_usage:row.get(11)?,mismatch_count:row.get(12)?,unverified_tokens:row.get(13)? }),
     ).map_err(|error| error.to_string())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenAnalysis {
+    summary: TokenSummary,
+    conversations: Vec<ConversationMetric>,
+    trend: Vec<TokenTrendPoint>,
+    projects: Vec<ProjectTokenMetric>,
+    models: Vec<ModelTokenMetric>,
+}
+
+fn analysis_for(connection: &Connection, project: Option<String>) -> Result<TokenAnalysis, String> {
+    // 同一次刷新使用一个只读快照，避免后台扫描夹在趋势与汇总查询之间。
+    let tx = connection
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    let data = TokenAnalysis {
+        summary: token_summary_for(&tx, project.as_deref().unwrap_or_default())?,
+        conversations: conversation_rows(&tx, Some(10), None, project.clone())?,
+        trend: trend_rows(&tx, Some(0), project.clone())?,
+        projects: project_rows(&tx)?,
+        models: model_rows(&tx, project)?,
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
 #[tauri::command]
-pub fn list_conversation_metrics(
+pub async fn token_analysis(
+    state: tauri::State<'_, DatabaseState>,
+    project: Option<String>,
+    sync_profiles: Option<bool>,
+) -> Result<TokenAnalysis, String> {
+    let database = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if sync_profiles.unwrap_or(false) {
+            crate::project_identity::sync_project_profiles_for_state(&database)?;
+        }
+        let db = database.connect()?;
+        analysis_for(&db, project)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_conversation_metrics(
     state: tauri::State<'_, DatabaseState>,
     limit: Option<i64>,
+    conversation_id: Option<String>,
+    project: Option<String>,
 ) -> Result<Vec<ConversationMetric>, String> {
-    let connection = state.connect()?;
+    let database = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = database.connect()?;
+        crate::project_identity::register_project_lookup(&db)?;
+        conversation_rows(&db, limit, conversation_id, project)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn conversation_rows(
+    connection: &Connection,
+    limit: Option<i64>,
+    conversation_id: Option<String>,
+    project: Option<String>,
+) -> Result<Vec<ConversationMetric>, String> {
     let mut statement = connection.prepare(
-        "SELECT id,title,cwd,COALESCE(NULLIF(project_override,''),COALESCE(NULLIF(cwd,''),'未归类项目')),model,updated_at,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,context_used_tokens,context_window,archived FROM conversations ORDER BY total_tokens DESC LIMIT ?1"
+        "SELECT id,title,cwd,workspace_project(COALESCE(NULLIF(project_override,''),cwd),COALESCE(NULLIF(project_override,''),cwd)) AS canonical,model,updated_at,input_tokens,cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,context_used_tokens,context_window,archived FROM conversations WHERE (?2 IS NULL OR id=?2) AND (?3='' OR canonical=?3) ORDER BY total_tokens DESC,updated_at DESC,id LIMIT ?1"
     ).map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map([limit.unwrap_or(50).clamp(1, 500)], |row| {
-            Ok(ConversationMetric {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                cwd: row.get(2)?,
-                project: row.get(3)?,
-                model: row.get(4)?,
-                updated_at: row.get(5)?,
-                input_tokens: row.get(6)?,
-                cached_input_tokens: row.get(7)?,
-                output_tokens: row.get(8)?,
-                reasoning_output_tokens: row.get(9)?,
-                total_tokens: row.get(10)?,
-                context_used_tokens: row.get(11)?,
-                context_window: row.get(12)?,
-                archived: row.get::<_, i64>(13)? != 0,
-            })
-        })
+        .query_map(
+            params![
+                limit.unwrap_or(50).clamp(1, 1000),
+                conversation_id,
+                project.unwrap_or_default()
+            ],
+            |row| {
+                Ok(ConversationMetric {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    cwd: row.get(2)?,
+                    project: row.get(3)?,
+                    model: row.get(4)?,
+                    updated_at: row.get(5)?,
+                    input_tokens: row.get(6)?,
+                    cached_input_tokens: row.get(7)?,
+                    output_tokens: row.get(8)?,
+                    reasoning_output_tokens: row.get(9)?,
+                    total_tokens: row.get(10)?,
+                    context_used_tokens: row.get(11)?,
+                    context_window: row.get(12)?,
+                    archived: row.get::<_, i64>(13)? != 0,
+                })
+            },
+        )
         .map_err(|error| error.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())
@@ -1611,30 +1755,40 @@ pub fn set_conversation_project(
 }
 
 #[tauri::command]
-pub fn token_trend(
+pub async fn token_trend(
     state: tauri::State<'_, DatabaseState>,
     days: Option<i64>,
+    project: Option<String>,
 ) -> Result<Vec<TokenTrendPoint>, String> {
-    let connection = state.connect()?;
+    let database = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = database.connect()?;
+        crate::project_identity::register_project_lookup(&db)?;
+        trend_rows(&db, days, project)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn trend_rows(
+    connection: &Connection,
+    days: Option<i64>,
+    project: Option<String>,
+) -> Result<Vec<TokenTrendPoint>, String> {
     let mut statement = connection.prepare(
-        "WITH ordered AS (
-           SELECT event_time,
-             MAX(input_tokens-LAG(input_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) AS input_delta,
-             MAX(cached_input_tokens-LAG(cached_input_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) AS cached_delta,
-             MAX(output_tokens-LAG(output_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) AS output_delta,
-             MAX(reasoning_output_tokens-LAG(reasoning_output_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) AS reasoning_delta,
-             MAX(total_tokens-LAG(total_tokens,1,0) OVER (PARTITION BY conversation_id ORDER BY event_time,id),0) AS total_delta
-           FROM token_events WHERE event_time IS NOT NULL
-         )
-         SELECT date(event_time,'localtime'),SUM(input_delta),SUM(cached_delta),SUM(output_delta),SUM(reasoning_delta),SUM(total_delta)
-         FROM ordered GROUP BY date(event_time,'localtime') ORDER BY date(event_time,'localtime') DESC LIMIT ?1",
+        "SELECT date(event_time,'localtime'),SUM(input_delta),SUM(cached_delta),SUM(output_delta),SUM(reasoning_delta),SUM(total_delta)
+         FROM token_deltas WHERE date(event_time,'localtime') IS NOT NULL
+         AND (?2='' OR conversation_id IN (SELECT id FROM conversations WHERE workspace_project(COALESCE(NULLIF(project_override,''),cwd),COALESCE(NULLIF(project_override,''),cwd))=?2)) GROUP BY 1 ORDER BY 1 DESC LIMIT ?1",
     ).map_err(|error| error.to_string())?;
     let rows = statement
         .query_map(
-            [match days.unwrap_or(14) {
-                value if value <= 0 => 3650,
-                value => value.clamp(1, 3650),
-            }],
+            params![
+                match days.unwrap_or(14) {
+                    value if value <= 0 => -1,
+                    value => value.clamp(1, 3650),
+                },
+                project.unwrap_or_default()
+            ],
             |row| {
                 Ok(TokenTrendPoint {
                     date: row.get(0)?,
@@ -1655,14 +1809,25 @@ pub fn token_trend(
 }
 
 #[tauri::command]
-pub fn project_token_metrics(
+pub async fn project_token_metrics(
     state: tauri::State<'_, DatabaseState>,
 ) -> Result<Vec<ProjectTokenMetric>, String> {
-    crate::project_identity::sync_project_profiles_for_state(&state)?;
-    let connection = state.connect()?;
+    let database = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::project_identity::sync_project_profiles_for_state(&database)?;
+        let db = database.connect()?;
+        crate::project_identity::register_project_lookup(&db)?;
+        project_rows(&db)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn project_rows(connection: &Connection) -> Result<Vec<ProjectTokenMetric>, String> {
     let mut statement = connection.prepare(
-        "SELECT COALESCE(NULLIF(project_override,''),COALESCE(NULLIF(cwd,''),'未归类项目')),COUNT(*),SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens),SUM(reasoning_output_tokens),SUM(total_tokens)
-         FROM conversations GROUP BY COALESCE(NULLIF(project_override,''),COALESCE(NULLIF(cwd,''),'未归类项目')) ORDER BY SUM(total_tokens) DESC LIMIT 50",
+        "SELECT workspace_project(COALESCE(NULLIF(project_override,''),cwd),COALESCE(NULLIF(project_override,''),cwd)) AS project,
+            COUNT(*),SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens),SUM(reasoning_output_tokens),SUM(total_tokens)
+         FROM conversations GROUP BY 1 ORDER BY SUM(total_tokens) DESC,project",
     ).map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([], |row| {
@@ -1677,51 +1842,42 @@ pub fn project_token_metrics(
             })
         })
         .map_err(|error| error.to_string())?;
-    let raw = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    drop(statement);
-    let mut grouped = BTreeMap::<String, ProjectTokenMetric>::new();
-    for item in raw {
-        let project = crate::project_identity::canonical_project_name(
-            &connection,
-            &item.project,
-            &item.project,
-        );
-        let entry = grouped
-            .entry(project.clone())
-            .or_insert(ProjectTokenMetric {
-                project,
-                conversation_count: 0,
-                input_tokens: 0,
-                cached_input_tokens: 0,
-                output_tokens: 0,
-                reasoning_output_tokens: 0,
-                total_tokens: 0,
-            });
-        entry.conversation_count += item.conversation_count;
-        entry.input_tokens += item.input_tokens;
-        entry.cached_input_tokens += item.cached_input_tokens;
-        entry.output_tokens += item.output_tokens;
-        entry.reasoning_output_tokens += item.reasoning_output_tokens;
-        entry.total_tokens += item.total_tokens;
-    }
-    let mut values = grouped.into_values().collect::<Vec<_>>();
-    values.sort_by_key(|item| std::cmp::Reverse(item.total_tokens));
-    Ok(values)
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn model_token_metrics(
+pub async fn model_token_metrics(
     state: tauri::State<'_, DatabaseState>,
+    project: Option<String>,
 ) -> Result<Vec<ModelTokenMetric>, String> {
-    let connection = state.connect()?;
+    let database = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = database.connect()?;
+        crate::project_identity::register_project_lookup(&db)?;
+        model_rows(&db, project)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn model_rows(
+    connection: &Connection,
+    project: Option<String>,
+) -> Result<Vec<ModelTokenMetric>, String> {
     let mut statement = connection.prepare(
-        "SELECT COALESCE(NULLIF(model,''),'未知模型'),COUNT(*),SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens),SUM(reasoning_output_tokens),SUM(total_tokens)
-         FROM conversations GROUP BY COALESCE(NULLIF(model,''),'未知模型') ORDER BY SUM(total_tokens) DESC",
+        "WITH contributions AS (
+            SELECT c.id,COALESCE(NULLIF(t.model,''),NULLIF(c.model,''),'未知模型') label,
+              COALESCE(d.input_delta,c.input_tokens) i,COALESCE(d.cached_delta,c.cached_input_tokens) cached,
+              COALESCE(d.output_delta,c.output_tokens) o,COALESCE(d.reasoning_delta,c.reasoning_output_tokens) r,
+              COALESCE(d.total_delta,c.total_tokens) total
+            FROM conversations c LEFT JOIN token_deltas d ON d.conversation_id=c.id LEFT JOIN token_events t ON t.id=d.event_id
+            WHERE ?1='' OR workspace_project(COALESCE(NULLIF(c.project_override,''),c.cwd),COALESCE(NULLIF(c.project_override,''),c.cwd))=?1
+        ) SELECT label,COUNT(DISTINCT id),SUM(i),SUM(cached),SUM(o),SUM(r),SUM(total)
+          FROM contributions GROUP BY label ORDER BY SUM(total) DESC,label",
     ).map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([project.unwrap_or_default()], |row| {
             Ok(ModelTokenMetric {
                 model: row.get(0)?,
                 conversation_count: row.get(1)?,
@@ -1737,76 +1893,284 @@ pub fn model_token_metrics(
         .map_err(|error| error.to_string())
 }
 
+pub(crate) fn internal_route(path: &str, query: &[(&str, &str)]) -> String {
+    // 仅用 URL 编码器生成站内链接，避免项目名、路径中的 &、# 等字符改变筛选条件。
+    let mut url = reqwest::Url::parse("https://localhost/").expect("固定站内 URL");
+    url.query_pairs_mut().extend_pairs(query);
+    format!("{path}?{}", url.query().unwrap_or_default())
+}
+
 #[tauri::command]
-pub fn search_workspace(
+pub async fn search_workspace(
     state: tauri::State<'_, DatabaseState>,
     query: String,
+    kind: Option<String>,
+    offset: Option<u32>,
 ) -> Result<Vec<WorkspaceSearchResult>, String> {
-    let query = query.trim();
+    let db = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let connection = db.connect()?;
+        search_rows(
+            &connection,
+            &query,
+            kind.as_deref().unwrap_or_default(),
+            offset.unwrap_or_default(),
+        )
+    })
+    .await
+    .map_err(|cause| cause.to_string())?
+}
+
+pub(crate) fn search_rows(
+    db: &Connection,
+    query: &str,
+    kind: &str,
+    offset: u32,
+) -> Result<Vec<WorkspaceSearchResult>, String> {
+    let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let pattern = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
-    let connection = state.connect()?;
-    let mut results = Vec::new();
-    let mut collect = |sql: &str, kind: &str, route_prefix: &str| -> Result<(), String> {
-        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([&pattern], |row| {
-                let id: String = row.get(0)?;
-                Ok(WorkspaceSearchResult {
-                    route: format!("{route_prefix}{id}"),
-                    id,
-                    kind: kind.to_string(),
-                    title: row.get(1)?,
-                    subtitle: row.get(2)?,
-                    date: row.get(3)?,
-                })
+    let words = serde_json::json!(query.split_whitespace().collect::<Vec<_>>()).to_string();
+    // 只投影列表显示信息。以字面量搜索，路径中的反斜线、% 和 _ 不再改变匹配范围。
+    let mut stmt=db.prepare(
+        "WITH records(kind,id,title,subtitle,stamp,body,extra,target) AS (
+          SELECT '任务',id,title,project,updated_at,note,'',id FROM tasks
+          UNION ALL SELECT 'Codex 对话',id,COALESCE(NULLIF(title,''),'未命名会话'),
+            COALESCE(NULLIF(project_override,''),NULLIF(cwd,''),'未归类项目') || CASE WHEN archived=1 THEN ' · 归档' ELSE '' END,
+            COALESCE(updated_at,started_at,''),cwd,'',id FROM conversations
+          UNION ALL SELECT '报告',id,title,CASE WHEN project<>'' THEN project||' · ' ELSE '' END || report_type || ' · ' || period_start,period_start,
+            content_markdown || ' ' || COALESCE(ai_summary,''),'',id FROM reports
+          UNION ALL SELECT '知识',id,title,COALESCE(project,'未归类项目'),updated_at,content || ' ' || COALESCE(tags,''),'',id FROM knowledge_items
+          UNION ALL SELECT '内容',id,title,category || ' · ' || CASE status WHEN 'selected' THEN '已选择' WHEN 'rejected' THEN '已淘汰' WHEN 'published' THEN '已发布' ELSE '候选' END,
+            idea_date,hook || ' ' || script,content_type,id FROM content_ideas
+          UNION ALL SELECT '接口',e.id,e.title,upper(e.method) || ' ' || e.path || ' · ' ||
+            COALESCE(NULLIF(s.apifox_project_name,''),NULLIF(s.document_title,''),'Apifox ' || s.external_project_id)
+            || CASE WHEN e.remote_id<>'' THEN ' · #' || e.remote_id ELSE '' END,
+            e.updated_at,e.search_text,'',e.id FROM api_endpoints e JOIN api_sources s ON s.id=e.source_id
+          UNION ALL SELECT '接口',s.id||':issue:'||(j.value->>'$.id'),j.value->>'$.label',
+            s.apifox_project_name||' · 详情待补全 #'||(j.value->>'$.id'),c.checked_at,COALESCE(j.value->>'$.fieldNames',''),s.id,j.value->>'$.id'
+            FROM api_sync_results c JOIN api_sources s ON s.id=c.source_id,
+            json_each(CASE WHEN json_valid(c.summary_json) THEN c.summary_json ELSE '{}' END,'$.failed') j
+            WHERE s.sync_status IN ('partial','stale','error') AND (j.value->>'$.id') IS NOT NULL
+          UNION ALL SELECT '项目',path,name,path,updated_at,category || ' ' || purpose || ' ' || technology_stack || ' ' || main_modules,'',path FROM repository_assets WHERE is_hidden=0
+          UNION ALL SELECT '缺陷',t.item_key,t.title,p.workspace_name || ' · ' || t.id || ' · ' || t.status_label,
+            COALESCE(NULLIF(t.modified_at,''),t.synced_at),t.description,t.workspace_id,t.id FROM tapd_work_items t
+            JOIN tapd_projects p ON p.workspace_id=t.workspace_id WHERE t.item_type='bug'
+        )
+        SELECT kind,id,COALESCE(title,''),COALESCE(subtitle,''),substr(stamp,1,10),COALESCE(extra,''),target FROM records
+        WHERE (?1='' OR kind=?1) AND NOT EXISTS(SELECT 1 FROM json_each(?2) terms
+          WHERE instr(lower(COALESCE(title,'') || ' ' || COALESCE(subtitle,'') || ' ' || COALESCE(body,'')),terms.value)=0)
+        ORDER BY CASE WHEN lower(title)=?3 THEN 0 WHEN instr(lower(title),?3)=1 THEN 1
+          WHEN instr(lower(title),?3)>0 THEN 2 WHEN instr(lower(subtitle),?3)>0 THEN 3 ELSE 4 END,
+          stamp DESC,kind,id LIMIT 51 OFFSET ?4"
+    ).map_err(|err|err.to_string())?;
+    let rows = stmt
+        .query_map(params![kind, words, query, offset], |row| {
+            let kind: String = row.get(0)?;
+            let date: Option<String> = row.get(4)?;
+            let extra: String = row.get(5)?;
+            let target: String = row.get(6)?;
+            let (route, key) = match kind.as_str() {
+                "任务" => ("/tasks", "task"),
+                "Codex 对话" => ("/tokens", "conversation"),
+                "报告" => ("/reports", "report"),
+                "知识" => ("/knowledge", "item"),
+                "内容" => ("/content", "idea"),
+                "接口" if !extra.is_empty() => ("/api-docs", "issue"),
+                "项目" => ("/projects", "project"),
+                "缺陷" => ("/tapd", "item"),
+                _ => ("/api-docs", "endpoint"),
+            };
+            let mut query = vec![(key, target.as_str())];
+            if kind == "缺陷" {
+                query.push(("project", &extra));
+            }
+            if key == "issue" {
+                query.push(("source", &extra));
+                query.push(("history", "1"));
+            }
+            if kind == "内容" {
+                query.push(("type", &extra));
+                query.push(("date", date.as_deref().unwrap_or_default()));
+            }
+            let route = internal_route(route, &query);
+            Ok(WorkspaceSearchResult {
+                kind,
+                id: row.get(1)?,
+                title: row.get(2)?,
+                subtitle: row.get(3)?,
+                date,
+                route,
             })
-            .map_err(|error| error.to_string())?;
-        results.extend(
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?,
-        );
-        Ok(())
-    };
-    collect(
-        "SELECT id,title,project,substr(updated_at,1,10) FROM tasks WHERE title LIKE ?1 ESCAPE '\\' OR project LIKE ?1 ESCAPE '\\' OR note LIKE ?1 ESCAPE '\\' ORDER BY updated_at DESC LIMIT 15",
-        "任务",
-        "/tasks?task=",
-    )?;
-    collect(
-        "SELECT id,COALESCE(NULLIF(title,''),'未命名会话'),COALESCE(NULLIF(project_override,''),COALESCE(NULLIF(cwd,''),'未归类项目')) || CASE WHEN archived=1 THEN ' · 归档' ELSE '' END,substr(COALESCE(updated_at,started_at),1,10) FROM conversations WHERE title LIKE ?1 ESCAPE '\\' OR cwd LIKE ?1 ESCAPE '\\' OR project_override LIKE ?1 ESCAPE '\\' ORDER BY updated_at DESC LIMIT 20",
-        "Codex 对话",
-        "/tokens?conversation=",
-    )?;
-    collect(
-        "SELECT id,title,report_type || ' · ' || period_start,period_start FROM reports WHERE title LIKE ?1 ESCAPE '\\' OR content_markdown LIKE ?1 ESCAPE '\\' OR ai_summary LIKE ?1 ESCAPE '\\' ORDER BY updated_at DESC LIMIT 15",
-        "报告",
-        "/reports?report=",
-    )?;
-    collect(
-        "SELECT id,title,COALESCE(project,'未归类项目'),substr(updated_at,1,10) FROM knowledge_items WHERE title LIKE ?1 ESCAPE '\\' OR content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\' ORDER BY updated_at DESC LIMIT 15",
-        "知识",
-        "/knowledge?item=",
-    )?;
-    collect(
-        "SELECT id,title,category || ' · ' || CASE status WHEN 'selected' THEN '已选择' WHEN 'rejected' THEN '已淘汰' WHEN 'published' THEN '已发布' ELSE '候选' END,idea_date FROM content_ideas WHERE title LIKE ?1 ESCAPE '\\' OR hook LIKE ?1 ESCAPE '\\' OR script LIKE ?1 ESCAPE '\\' ORDER BY idea_date DESC,updated_at DESC LIMIT 15",
-        "内容",
-        "/content?idea=",
-    )?;
-    collect(
-        "SELECT e.id,e.title,upper(e.method) || ' ' || e.path || ' · ' || COALESCE(NULLIF(s.apifox_project_name,''),NULLIF(s.document_title,''),'Apifox ' || s.external_project_id),substr(e.updated_at,1,10) FROM api_endpoints e JOIN api_sources s ON s.id=e.source_id WHERE e.title LIKE ?1 ESCAPE '\\' OR e.path LIKE ?1 ESCAPE '\\' OR e.description LIKE ?1 ESCAPE '\\' OR e.search_text LIKE ?1 ESCAPE '\\' ORDER BY e.updated_at DESC LIMIT 15",
-        "接口",
-        "/api-docs?endpoint=",
-    )?;
-    results.sort_by(|a, b| b.date.cmp(&a.date));
-    results.truncate(50);
-    Ok(results)
+        })
+        .map_err(|err| err.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
 mod migration_tests {
+    #[test]
+    fn v51_upgrade_protects_reports_and_reindexes_fields_without_touching_saved_ids() {
+        let dir = test_directory("upgrade51");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.sqlite3");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("CREATE TABLE app_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            INSERT INTO app_meta VALUES('schema_version','51');
+            CREATE TABLE reports(id TEXT PRIMARY KEY,report_type TEXT NOT NULL,period_start TEXT NOT NULL,period_end TEXT NOT NULL,
+              title TEXT NOT NULL,content_markdown TEXT NOT NULL,ai_summary TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+            INSERT INTO reports VALUES('daily','daily','2026-07-01','2026-07-01','日报','我的正文','手写摘要','draft','then','then');").unwrap();
+        let legacy = API_ENDPOINTS_SCHEMA.replace(
+            "remote_id TEXT NOT NULL DEFAULT ''",
+            "UNIQUE(source_id,module_id,method,path)",
+        );
+        old.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        old.execute_batch(&legacy).unwrap();
+        old.execute("INSERT INTO api_endpoints(id,source_id,module_id,method,path,title,document_json,is_favorite,updated_at)
+            VALUES('old','s','10','GET','/abc','我的接口',?1,1,'then')",
+            [serde_json::json!({"parameters":[{"name":"testParam","in":"query","example":"not-an-index"}]}).to_string()]).unwrap();
+        drop(old);
+        // 还原版本 51 的来源记录，保留当时使用的字段和约束。
+        let template = DatabaseState::new(dir.join("empty.sqlite3")).unwrap();
+        let create: String = template
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name='api_sources'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(&format!("PRAGMA foreign_keys=OFF;{create}; INSERT INTO api_sources(id,external_project_id,created_at,updated_at) VALUES('s','100','t','t');")).unwrap();
+        let assets: String = template
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name='repository_assets'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        old.execute_batch(&format!("{assets}; INSERT INTO repository_assets(path,name,remote_url,last_scanned_at,updated_at) VALUES('demo','项目','https://demo@example.test/repo?key=demo','t','t');")).unwrap();
+        drop(old);
+        let state = DatabaseState::new(path.clone()).unwrap();
+        assert_eq!(backup_files(&dir).len(), 1);
+        let db = state.connect().unwrap();
+        assert_eq!(schema_version(&db).unwrap(), Some(SCHEMA_VERSION));
+        assert_eq!(
+            db.query_row(
+                "SELECT remote_url FROM repository_assets WHERE path='demo'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "https://example.test/repo"
+        );
+        let indexed:String=db.query_row("SELECT search_text FROM api_endpoints WHERE id='old' AND is_favorite=1 AND module_id='10' AND remote_id=''",[],|r|r.get(0)).unwrap();
+        assert!(indexed.contains("testParam") && !indexed.contains("not-an-index"));
+        db.execute_batch("INSERT INTO api_endpoints(id,source_id,module_id,method,path,title,remote_id,updated_at) VALUES('copy','s','10','GET','/abc','另一接口','12','now');
+            UPDATE reports SET title='修订' WHERE id='daily';").unwrap();
+        assert!(db
+            .query_row(
+                "SELECT manual FROM report_edits WHERE report_id='daily'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        assert_eq!(
+            db.query_row(
+                "SELECT content_markdown FROM report_versions WHERE title='日报'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "我的正文"
+        );
+        drop(db);
+        let reopened = DatabaseState::new(path).unwrap();
+        assert_eq!(backup_files(&dir).len(), 1);
+        assert_eq!(
+            reopened
+                .connect()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            0
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn token_analysis_agrees_across_models_projects_days_and_older_conversations() {
+        let dir = test_directory("token-analysis");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = DatabaseState::new(dir.join("db.sqlite")).unwrap();
+        let db = state.connect().unwrap();
+        db.execute_batch("INSERT INTO conversations(id,source_file,imported_at,total_tokens,cwd,project_override,archived)
+           VALUES('x','x','','150','temp/one',NULL,0),('y','y','',5,'elsewhere','one',1),('z','z','',73,'temp/two',NULL,0);
+           INSERT INTO token_events(conversation_id,event_time,total_tokens,model) VALUES
+           ('x','2026-06-10T01:00:00Z',100,'A'),('x',NULL,0,'A'),('x','2026-06-11T01:00:00Z',150,'B'),
+           ('y','2026-06-10T01:00:00Z',5,'B'),('z','2026-06-10T01:00:00Z',73,'A');
+           INSERT INTO token_deltas SELECT * FROM valid_token_deltas;").unwrap();
+        let data = analysis_for(&db, Some("one".into())).unwrap();
+        assert_eq!(
+            (
+                data.summary.total_tokens,
+                data.summary.archived_count,
+                data.summary.mismatch_count
+            ),
+            (155, 1, 0)
+        );
+        assert_eq!(data.conversations.len(), 2);
+        assert_eq!(data.trend.iter().map(|d| d.total_tokens).sum::<i64>(), 155);
+        assert_eq!(
+            data.models
+                .iter()
+                .map(|d| d.total_tokens)
+                .collect::<Vec<_>>(),
+            [100, 55]
+        );
+        assert_eq!(
+            data.projects
+                .iter()
+                .map(|d| d.total_tokens)
+                .collect::<Vec<_>>(),
+            [155, 73]
+        );
+        assert_eq!(analysis_for(&db, None).unwrap().summary.total_tokens, 228);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn workspace_search_paginates_literal_terms_and_encodes_navigation() {
+        let dir = test_directory("paged-search");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = DatabaseState::new(dir.join("db.sqlite")).unwrap();
+        let db = state.connect().unwrap();
+        db.execute_batch("INSERT INTO api_sources(id,external_project_id,created_at,updated_at) VALUES('s','123','t','t');
+          WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<71)
+          INSERT INTO api_endpoints(id,source_id,method,path,title,remote_id,search_text,updated_at)
+          SELECT 'e'||n,'s','GET','/item','查询'||n,n,'响应 data.userId 用户编号','2026-02-03' FROM seq;
+          INSERT INTO repository_assets(path,name,last_scanned_at,updated_at) VALUES('C:\\A#1&B_20%','项目示例','t','t');").unwrap();
+        let page = search_rows(&db, "GET 用户编号", "", 0).unwrap();
+        let next = search_rows(&db, "GET 用户编号", "接口", 50).unwrap();
+        assert_eq!((page.len(), next.len()), (51, 21));
+        assert_eq!(page[50].id, next[0].id);
+        assert_eq!(search_rows(&db, "查询7", "", 0).unwrap()[0].title, "查询7");
+        assert_eq!(
+            search_rows(&db, "_20%", "", 0).unwrap()[0].route,
+            "/projects?project=C%3A%5CA%231%26B_20%25"
+        );
+        assert_eq!(search_rows(&db, "用户编号", "项目", 0).unwrap().len(), 0);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn module_endpoint_migration_preserves_cached_rows_and_accepts_overlapping_paths() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
@@ -1819,7 +2183,7 @@ mod migration_tests {
         let legacy = super::API_ENDPOINTS_SCHEMA
             .replace("module_id TEXT NOT NULL DEFAULT '',", "")
             .replace(
-                "UNIQUE(source_id,module_id,method,path)",
+                "remote_id TEXT NOT NULL DEFAULT ''",
                 "UNIQUE(source_id,method,path)",
             );
         db.execute_batch(&legacy).unwrap();

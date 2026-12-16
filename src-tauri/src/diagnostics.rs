@@ -1,6 +1,7 @@
 //! 本机后台诊断：只记录固定任务名、时间、耗时和错误类别，不保存业务正文或认证信息。
+pub mod sync;
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
@@ -15,7 +16,7 @@ static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 static TASKS: Mutex<BTreeMap<String, BackgroundTaskStatus>> = Mutex::new(BTreeMap::new());
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundTaskStatus {
     pub id: String,
@@ -29,6 +30,9 @@ pub struct BackgroundTaskStatus {
 }
 
 pub fn initialize(directory: PathBuf) {
+    if let Ok(mut tasks) = TASKS.lock() {
+        *tasks = sync::read(&directory);
+    }
     let _ = DIRECTORY.set(directory);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -46,7 +50,23 @@ pub fn initialize(directory: PathBuf) {
 
 fn safe_error(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("timeout") || error.contains("超时") {
+    if error.contains("部分记录") {
+        "部分记录未同步，请在模块中查看详细原因"
+    } else if error.contains("任务被中断") {
+        "任务被中断，请重新同步"
+    } else if lower.contains("429") || error.contains("过于频繁") {
+        "请求过于频繁，请稍后重试"
+    } else if error.contains("未配置") || error.contains("先配置") || error.contains("检查配置")
+    {
+        "请检查配置和服务凭据"
+    } else if lower.contains("network")
+        || lower.contains("connection")
+        || error.contains("网络不可用")
+    {
+        "网络不可用，请检查连接后重试"
+    } else if lower.contains("403") {
+        "访问被拒绝，请检查目录权限或服务授权"
+    } else if lower.contains("timeout") || error.contains("超时") {
         "执行超时，请检查网络或稍后重试"
     } else if lower.contains("locked") || lower.contains("busy") || error.contains("占用") {
         "资源忙，请稍后重试"
@@ -80,6 +100,7 @@ fn append(status: &BackgroundTaskStatus) {
     if let (Some(directory), Ok(_guard)) = (DIRECTORY.get(), LOG_LOCK.lock()) {
         // 日志失败不改变原业务结果，也不让后台线程panic。
         let _ = append_to(directory, status);
+        let _ = sync::save(directory, status);
     }
 }
 
@@ -88,42 +109,84 @@ pub fn run_task<T>(
     name: &str,
     action: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let started = Instant::now();
-    if let Ok(mut tasks) = TASKS.lock() {
-        let task = tasks.entry(id.into()).or_default();
-        task.id = id.into();
-        task.name = name.into();
-        task.running = true;
-        task.started_at = Some(Utc::now().to_rfc3339());
-    }
-    // 线程异常也要结束“运行中”状态；记录固定说明后继续上抛，不吞掉程序错误。
-    let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action));
-    let (result, panic) = match execution {
-        Ok(result) => (result, None),
-        Err(payload) => (Err("后台任务发生未处理异常".into()), Some(payload)),
-    };
-    let status = TASKS.lock().ok().map(|mut tasks| {
-        let task = tasks.entry(id.into()).or_default();
-        task.running = false;
-        task.finished_at = Some(Utc::now().to_rfc3339());
-        task.duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        task.error_message = result
-            .as_ref()
-            .err()
-            .map(|error| safe_error(error))
-            .unwrap_or_default();
-        if result.is_ok() {
-            task.last_success_at = task.finished_at.clone();
-        }
-        task.clone()
-    });
-    if let Some(status) = status {
-        append(&status);
-    }
-    if let Some(payload) = panic {
-        std::panic::resume_unwind(payload);
-    }
+    run_checked(id, name, action, |_| false)
+}
+
+pub fn run_checked<T>(
+    id: &str,
+    name: &str,
+    action: impl FnOnce() -> Result<T, String>,
+    partial: impl FnOnce(&T) -> bool,
+) -> Result<T, String> {
+    let task = Task::start(id, name);
+    let result = action();
+    task.complete(&result, partial);
     result
+}
+
+// 异步取消和线程异常都会走 Drop，避免状态永久停留在“运行中”。
+pub struct Task {
+    id: String,
+    started: Instant,
+    done: bool,
+}
+
+impl Task {
+    fn start(id: &str, name: &str) -> Self {
+        Self::begin(id, name, false).expect("non-exclusive task")
+    }
+    pub fn exclusive(id: &str, name: &str) -> Result<Self, String> {
+        Self::begin(id, name, true).ok_or_else(|| format!("{name}正在执行，请稍后刷新。"))
+    }
+    fn begin(id: &str, name: &str, exclusive: bool) -> Option<Self> {
+        if let Ok(mut tasks) = TASKS.lock() {
+            let task = tasks.entry(id.into()).or_default();
+            if exclusive && task.running {
+                return None;
+            }
+            task.id = id.into();
+            task.name = name.into();
+            task.running = true;
+            task.started_at = Some(Utc::now().to_rfc3339());
+        }
+        Some(Self {
+            id: id.into(),
+            started: Instant::now(),
+            done: false,
+        })
+    }
+    pub fn complete<T>(mut self, result: &Result<T, String>, partial: impl FnOnce(&T) -> bool) {
+        let reason = match result {
+            Err(e) => Some(e.as_str()),
+            Ok(value) if partial(value) => Some("部分记录未同步"),
+            Ok(_) => None,
+        };
+        self.finish(reason);
+    }
+    fn finish(&mut self, reason: Option<&str>) {
+        self.done = true;
+        let status = TASKS.lock().ok().map(|mut tasks| {
+            let task = tasks.entry(self.id.clone()).or_default();
+            task.running = false;
+            task.finished_at = Some(Utc::now().to_rfc3339());
+            task.duration_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            task.error_message = reason.map(safe_error).unwrap_or_default();
+            if reason.is_none() {
+                task.last_success_at = task.finished_at.clone();
+            }
+            task.clone()
+        });
+        if let Some(status) = status {
+            append(&status);
+        }
+    }
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish(Some("任务被中断"));
+        }
+    }
 }
 
 #[tauri::command]
@@ -180,6 +243,17 @@ mod tests {
                 .unwrap();
         assert_eq!(value["id"], "test");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_scans_return_usable_data_without_advancing_last_success() {
+        let count = run_checked("test-part", "test", || Ok(3), |count| *count > 0).unwrap();
+        assert_eq!(count, 3);
+        let status = list_background_task_status()
+            .into_iter()
+            .find(|t| t.id == "test-part")
+            .unwrap();
+        assert!(status.last_success_at.is_none() && status.error_message.contains("部分记录"));
     }
 
     #[test]

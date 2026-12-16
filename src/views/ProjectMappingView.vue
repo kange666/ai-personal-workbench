@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useRoute } from "vue-router";
 import { isTauriRuntime, listProjectProfiles, previewProjectProfile, saveProjectProfile, type ProjectMappingPreview, type ProjectProfile, type ProjectProfileUpdate } from "../services/backend";
 import { backgroundRequest } from "../services/backendRequest";
 
+const route = useRoute();
 const profiles = ref<ProjectProfile[]>([]);
 const selectedId = ref("");
 const query = ref("");
@@ -58,11 +60,23 @@ function selectProfile(item:ProjectProfile) {
   message.value=""; error.value="";
 }
 
+function followRepository() {
+  const normalize = (path:string) => path.trim().replaceAll("\\","/").replace(/\/+$/, "").toLowerCase();
+  const path = normalize(String(route?.query.project || ""));
+  if (!path) return false;
+  const profile = profiles.value.find(item => normalize(item.repositoryPath) === path);
+  if (profile) { query.value = ""; selectProfile(profile); }
+  else { selectedId.value=""; query.value=""; error.value = "没有找到该路径的项目身份，请先同步项目资产或手动选定对应项目。"; }
+  return true;
+}
+watch(() => route?.query.project, () => { if (!loading.value) followRepository(); });
+
 async function load() {
   if (!isTauriRuntime()) return;
   loading.value=true; error.value="";
   try {
     profiles.value=await listProjectProfiles();
+    if (!selectedId.value && followRepository()) return;
     const current=profiles.value.find(item=>item.id===selectedId.value) || profiles.value[0];
     if(current) selectProfile(current);
   } catch(cause) { error.value=String(cause); }
@@ -98,7 +112,7 @@ onBeforeUnmount(() => { clearTimeout(previewTimer); previewSequence++; });
         <label class="mapping-search">⌕<input v-model="query" placeholder="搜索项目、路径或别名"></label>
         <div>
           <button v-for="item in filtered" :key="item.id" :disabled="loading" :class="{active:item.id===selectedId}" @click="selectProfile(item)"><span><b>{{ item.displayName }}</b><small>{{ item.repositoryPath || "未关联本地目录" }}</small></span><em>{{ item.aliases.length }} 个别名</em></button>
-          <p v-if="!filtered.length">没有符合条件的项目。</p>
+          <p v-if="!filtered.length && !loading && !error">没有符合条件的项目。</p>
         </div>
       </aside>
       <form v-if="selectedId" class="mapping-editor" @submit.prevent="save">

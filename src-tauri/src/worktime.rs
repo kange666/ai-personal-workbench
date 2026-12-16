@@ -1,5 +1,5 @@
 use crate::{database::DatabaseState, project_identity};
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -55,6 +55,7 @@ pub struct WorkSummary {
     pub by_project: Vec<WorkBreakdown>,
     pub by_type: Vec<WorkBreakdown>,
     pub daily: Vec<DailyWorkMinutes>,
+    pub effective_minutes_by_id: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,8 +80,8 @@ fn parse_local_event(value: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").ok()
 }
 
-fn time_text(value: NaiveDateTime) -> String {
-    format!("{:02}:{:02}", value.hour(), value.minute())
+fn time_text(minutes: i64) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn work_type_for(kind: &str, text: &str) -> String {
@@ -149,7 +150,7 @@ fn activity_events(
                FROM conversation_messages m JOIN conversations c ON c.id=m.conversation_id
                WHERE m.event_time IS NOT NULL AND date(m.event_time,'localtime') BETWEEN ?1 AND ?2
                UNION ALL
-               SELECT strftime('%Y-%m-%dT%H:%M:%S',gc.committed_at,'localtime'),gr.name,'git',gc.subject
+               SELECT strftime('%Y-%m-%dT%H:%M:%S',gc.committed_at,'localtime'),gc.repository_path,'git',gc.subject
                FROM git_commits gc JOIN git_repositories gr ON gr.path=gc.repository_path
                WHERE date(gc.committed_at,'localtime') BETWEEN ?1 AND ?2
                  AND (gr.user_name='' OR lower(trim(gc.author_name))=lower(trim(gr.user_name)))
@@ -163,12 +164,13 @@ fn activity_events(
                SELECT strftime('%Y-%m-%dT%H:%M:%S',tr.finished_at,'localtime'),tr.project,'test',tr.menu_name||' '||tr.mode
                FROM test_runs tr WHERE tr.finished_at IS NOT NULL AND date(tr.finished_at,'localtime') BETWEEN ?1 AND ?2
                UNION ALL
-               SELECT strftime('%Y-%m-%dT%H:%M:%S',r.updated_at,'localtime'),'星枢工作台','report',r.title
+               SELECT strftime('%Y-%m-%dT%H:%M:%S',r.updated_at,'localtime'),COALESCE(NULLIF(r.project,''),'星枢工作台'),'report',r.title
                FROM reports r WHERE date(r.updated_at,'localtime') BETWEEN ?1 AND ?2
+                 AND NOT EXISTS(SELECT 1 FROM report_edits e WHERE e.report_id=r.id AND e.manual=0)
                UNION ALL
                SELECT strftime('%Y-%m-%dT%H:%M:%S',k.updated_at,'localtime'),COALESCE(NULLIF(k.project,''),'星枢工作台'),'knowledge',k.title
                FROM knowledge_items k WHERE date(k.updated_at,'localtime') BETWEEN ?1 AND ?2
-             ) WHERE local_time IS NOT NULL ORDER BY local_time",
+             ) WHERE local_time IS NOT NULL ORDER BY local_time,project,kind,detail",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
@@ -226,40 +228,57 @@ fn estimated_sessions(events: Vec<ActivityEvent>, threshold: i64) -> Vec<WorkSes
         }
     }
     let now = Utc::now().to_rfc3339();
-    groups
-        .into_iter()
-        .filter_map(|group| {
-            let first = group.first()?.time;
-            let last = group.last()?.time;
-            let end = if group.len() == 1 {
-                first + Duration::minutes(SINGLE_EVENT_MINUTES)
+    let minutes = |t: NaiveDateTime| i64::from(t.hour() * 60 + t.minute());
+    let mut sessions = Vec::new();
+    for group in groups {
+        let first = group[0].time;
+        let mut start = minutes(first);
+        let end = minutes(group.last().unwrap().time)
+            .max(start + SINGLE_EVENT_MINUTES)
+            .min(1440);
+        // 相邻活动切换项目时，以两次活动的中点为界。分钟级时间线不重叠，跨天不借用次日工时。
+        let mut from = 0;
+        for to in 1..=group.len() {
+            if to < group.len() && group[to - 1].project == group[to].project {
+                continue;
+            }
+            let boundary = if to == group.len() {
+                end
             } else {
-                last
+                ((minutes(group[to - 1].time) + minutes(group[to].time) + 1) / 2)
+                    .max(start + 1)
+                    .min(end)
             };
-            let duration = end
-                .signed_duration_since(first)
-                .num_minutes()
-                .max(SINGLE_EVENT_MINUTES);
-            let project =
-                most_frequent(group.iter().map(|item| item.project.clone()), "未归类项目");
-            let work_type =
-                most_frequent(group.iter().map(|item| item.work_type.clone()), "功能开发");
-            let kinds = most_frequent(group.iter().map(|item| item.kind.clone()), "本地");
-            Some(WorkSession {
-                id: format!("estimated-{}", Uuid::new_v4()),
-                date: first.date().format("%Y-%m-%d").to_string(),
-                start_time: time_text(first),
-                end_time: time_text(end),
-                duration_minutes: duration,
-                project,
-                work_type,
-                source: "estimated".to_string(),
-                note: format!("根据 {} 等本地活动估算，共 {} 个活动点", kinds, group.len()),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            })
-        })
-        .collect()
+            let segment = &group[from..to];
+            let work_type = most_frequent(
+                segment.iter().map(|item| item.work_type.clone()),
+                "功能开发",
+            );
+            let kinds = most_frequent(segment.iter().map(|item| item.kind.clone()), "本地");
+            if start < boundary {
+                sessions.push(WorkSession {
+                    id: format!("estimated-{}", Uuid::new_v4()),
+                    date: first.date().format("%Y-%m-%d").to_string(),
+                    start_time: time_text(start),
+                    end_time: time_text(boundary),
+                    duration_minutes: boundary - start,
+                    project: segment[0].project.clone(),
+                    work_type,
+                    source: "estimated".into(),
+                    note: format!(
+                        "根据 {} 等本地活动估算，共 {} 个活动点",
+                        kinds,
+                        segment.len()
+                    ),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                });
+            }
+            from = to;
+            start = boundary;
+        }
+    }
+    sessions
 }
 
 fn insert_session(connection: &rusqlite::Connection, session: &WorkSession) -> Result<(), String> {
@@ -369,7 +388,7 @@ fn session_rows(
     let connection = state.connect()?;
     let mut statement = connection.prepare(
         "SELECT id,date,start_time,end_time,duration_minutes,project,work_type,source,note,created_at,updated_at
-         FROM work_sessions WHERE date BETWEEN ?1 AND ?2 ORDER BY date DESC,start_time",
+         FROM work_sessions WHERE date BETWEEN ?1 AND ?2 ORDER BY date DESC,start_time,id",
     ).map_err(|error| error.to_string())?;
     let rows = statement
         .query_map(params![start_date, end_date], |row| {
@@ -393,56 +412,102 @@ fn session_rows(
 }
 
 fn minute_of_day(value: &str) -> Option<i64> {
+    if value == "24:00" {
+        return Some(1440);
+    }
     NaiveTime::parse_from_str(value, "%H:%M")
         .ok()
         .map(|time| i64::from(time.hour()) * 60 + i64::from(time.minute()))
 }
 
-fn overlaps(left: &WorkSession, right: &WorkSession) -> bool {
-    if left.date != right.date {
-        return false;
-    }
-    let Some((left_start, left_end, right_start, right_end)) = minute_of_day(&left.start_time)
-        .zip(minute_of_day(&left.end_time))
-        .zip(minute_of_day(&right.start_time).zip(minute_of_day(&right.end_time)))
-        .map(|((a, b), (c, d))| (a, b, c, d))
-    else {
-        return false;
-    };
-    left_start < right_end && right_start < left_end
-}
-
 fn effective_sessions(sessions: &[WorkSession]) -> Vec<WorkSession> {
-    let manual = sessions
+    // 先在整天的时间线上抵消重叠，再按项目筛选。修正跨项目时也不能计入两份时间。
+    let mut ordered = sessions
         .iter()
-        .filter(|item| item.source == "manual")
-        .cloned()
+        .filter(|v| matches!(v.source.as_str(), "manual" | "estimated"))
         .collect::<Vec<_>>();
-    let mut effective = manual.clone();
-    effective.extend(
-        sessions
-            .iter()
-            .filter(|item| {
-                item.source == "estimated" && !manual.iter().any(|manual| overlaps(item, manual))
-            })
-            .cloned(),
-    );
-    effective
+    ordered.sort_by(|a, b| {
+        a.date
+            .cmp(&b.date)
+            .then_with(|| b.source.cmp(&a.source))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut day = "";
+    let mut covered = [false; 1440];
+    let mut result = Vec::new();
+    for item in ordered {
+        if day != item.date {
+            day = &item.date;
+            covered.fill(false);
+        }
+        let mut kept = item.clone();
+        if let Some((start, end)) =
+            minute_of_day(&item.start_time).zip(minute_of_day(&item.end_time))
+        {
+            // 兼容旧版 23:xx 的单个活动点以及极短活动区间。
+            let end = if item.source == "estimated" {
+                (start + item.duration_minutes).min(1440)
+            } else {
+                end
+            };
+            if end > start {
+                let slots = &mut covered[start as usize..end as usize];
+                let free = slots.iter().filter(|used| !**used).count() as i64;
+                slots.fill(true);
+                let length = end - start;
+                // 人工输入的分钟数允许与时间段不同，只按未覆盖的比例折算。
+                kept.duration_minutes = if item.source == "estimated" {
+                    free
+                } else {
+                    (item.duration_minutes * free + length / 2) / length
+                };
+            }
+        }
+        if kept.duration_minutes > 0 {
+            result.push(kept)
+        }
+    }
+    result
 }
 
+#[cfg(test)]
 pub fn summary_for_range(
     state: &DatabaseState,
     start_date: &str,
     end_date: &str,
     refresh: bool,
 ) -> Result<WorkSummary, String> {
+    summary_for_project(state, start_date, end_date, refresh, None)
+}
+
+pub fn summary_for_project(
+    state: &DatabaseState,
+    start_date: &str,
+    end_date: &str,
+    refresh: bool,
+    project: Option<&str>,
+) -> Result<WorkSummary, String> {
     parse_date(start_date)?;
     parse_date(end_date)?;
     if refresh {
         rebuild_estimated_sessions(state, start_date, end_date)?;
     }
-    let sessions = session_rows(state, start_date, end_date)?;
-    let effective = effective_sessions(&sessions);
+    let mut sessions = session_rows(state, start_date, end_date)?;
+    let connection = state.connect()?;
+    let identities = project_identity::ProjectIdentityMap::load(&connection)?;
+    for item in &mut sessions {
+        item.project = identities.canonical_name(&item.project, &item.project);
+    }
+    let mut effective = effective_sessions(&sessions);
+    if let Some(name) = project.filter(|name| !name.trim().is_empty()) {
+        sessions.retain(|s| s.project == name);
+        effective.retain(|s| s.project == name);
+    }
+    let mut effective_minutes_by_id = sessions
+        .iter()
+        .map(|s| (s.id.clone(), 0))
+        .collect::<BTreeMap<_, _>>();
     let estimated_minutes = sessions
         .iter()
         .filter(|item| item.source == "estimated")
@@ -457,11 +522,9 @@ pub fn summary_for_range(
     let mut projects = BTreeMap::<String, i64>::new();
     let mut types = BTreeMap::<String, i64>::new();
     let mut daily = BTreeMap::<String, (i64, i64, i64)>::new();
-    let connection = state.connect()?;
-    let identities = project_identity::ProjectIdentityMap::load(&connection)?;
     for item in &effective {
-        let project = identities.canonical_name(&item.project, &item.project);
-        *projects.entry(project).or_default() += item.duration_minutes;
+        effective_minutes_by_id.insert(item.id.clone(), item.duration_minutes);
+        *projects.entry(item.project.clone()).or_default() += item.duration_minutes;
         *types.entry(item.work_type.clone()).or_default() += item.duration_minutes;
         daily.entry(item.date.clone()).or_default().0 += item.duration_minutes;
     }
@@ -482,6 +545,7 @@ pub fn summary_for_range(
         values
     };
     Ok(WorkSummary {
+        effective_minutes_by_id,
         start_date: start_date.to_string(),
         end_date: end_date.to_string(),
         total_minutes,
@@ -518,7 +582,13 @@ pub async fn list_work_sessions(
         if refresh.unwrap_or(true) {
             rebuild_estimated_sessions(&state, &start_date, &end_date)?;
         }
-        session_rows(&state, &start_date, &end_date)
+        let db = state.connect()?;
+        let map = project_identity::ProjectIdentityMap::load(&db)?;
+        let mut rows = session_rows(&state, &start_date, &end_date)?;
+        for item in &mut rows {
+            item.project = map.canonical_name(&item.project, &item.project);
+        }
+        Ok(rows)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -530,10 +600,17 @@ pub async fn work_summary(
     start_date: String,
     end_date: String,
     refresh: Option<bool>,
+    project: Option<String>,
 ) -> Result<WorkSummary, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        summary_for_range(&state, &start_date, &end_date, refresh.unwrap_or(true))
+        summary_for_project(
+            &state,
+            &start_date,
+            &end_date,
+            refresh.unwrap_or(true),
+            project.as_deref(),
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -548,7 +625,7 @@ pub fn save_work_session(
     let start =
         minute_of_day(&session.start_time).ok_or_else(|| "开始时间格式无效。".to_string())?;
     let end = minute_of_day(&session.end_time).ok_or_else(|| "结束时间格式无效。".to_string())?;
-    if end <= start {
+    if end <= start || start >= 1440 {
         return Err("结束时间必须晚于开始时间。".into());
     }
     if session.project.trim().is_empty() || session.work_type.trim().is_empty() {
@@ -681,6 +758,27 @@ mod tests {
     }
 
     #[test]
+    fn switches_split_a_continuous_span_and_midnight_never_spills() {
+        let rows = estimated_sessions(
+            vec![
+                event("09:00", "A"),
+                event("09:20", "B"),
+                event("09:40", "B"),
+                event("10:00", "A"),
+                event("23:55", "B"),
+            ],
+            45,
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.project.as_str(), r.duration_minutes))
+                .collect::<Vec<_>>(),
+            vec![("A", 10), ("B", 40), ("A", 10), ("B", 5)]
+        );
+        assert_eq!(rows[0].end_time, rows[1].start_time);
+        assert_eq!(rows[3].end_time, "24:00");
+    }
+    #[test]
     fn activity_gap_builds_expected_intervals() {
         let sessions = estimated_sessions(
             vec![
@@ -719,8 +817,24 @@ mod tests {
         manual.duration_minutes = 60;
         manual.source = "manual".into();
         let effective = effective_sessions(&[base.clone(), manual.clone()]);
-        assert_eq!(effective.len(), 1);
+        assert_eq!(effective.len(), 2);
         assert_eq!(effective[0].id, "m");
+        assert_eq!(effective[1].duration_minutes, 60);
+        assert_eq!(base.duration_minutes, 120);
+        let mut changed = manual.clone();
+        changed.id = "new".into();
+        changed.project = "B".into();
+        changed.start_time = "10:00".into();
+        changed.end_time = "10:45".into();
+        changed.duration_minutes = 45;
+        changed.updated_at = "2026".into();
+        let overlapping = effective_sessions(&[base.clone(), manual, changed]);
+        assert_eq!(
+            overlapping.iter().map(|s| s.duration_minutes).sum::<i64>(),
+            120
+        );
+        assert_eq!(overlapping[0].project, "B");
+        assert_eq!(overlapping[1].duration_minutes, 30);
         assert_eq!(base.source, "estimated");
     }
 

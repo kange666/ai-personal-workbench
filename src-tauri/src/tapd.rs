@@ -17,6 +17,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod review;
+
 const CREDENTIAL_SERVICE: &str = "AI Personal Workbench";
 const CREDENTIAL_USER: &str = "tapd-openapi";
 const TAPD_API_ROOT: &str = "https://api.tapd.cn";
@@ -169,6 +171,7 @@ pub struct TapdCodexJob {
     changed_files: Vec<String>,
     test_summary: String,
     review_status: String,
+    review_steps: Vec<review::Step>,
     review_note: String,
     reviewed_at: Option<String>,
     trigger_source: String,
@@ -241,13 +244,22 @@ pub struct TapdJobReview {
     note: String,
     #[serde(default)]
     allow_untested: bool,
+    #[serde(default)]
+    verify_only: bool,
+    expected_status: Option<String>,
 }
 
 fn credential_entry() -> Result<Entry, String> {
+    if crate::isolated_audit() {
+        return Err("隔离审查不访问真实凭据。".into());
+    }
     Entry::new(CREDENTIAL_SERVICE, CREDENTIAL_USER).map_err(|error| error.to_string())
 }
 
 fn credentials() -> Result<(TapdCredential, String), String> {
+    if crate::isolated_audit() {
+        return Err("隔离审查不访问真实凭据。".into());
+    }
     let access_token = std::env::var("TAPD_ACCESS_TOKEN").unwrap_or_default();
     if !access_token.trim().is_empty() {
         return Ok((
@@ -992,6 +1004,16 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<TapdCodexJob> {
         result_head: row.get(11)?,
         test_summary: row.get(12)?,
         review_status: row.get(13)?,
+        review_steps: match row.get::<_, Option<String>>(28)? {
+            None => Vec::new(),
+            Some(raw) => serde_json::from_str(&raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    28,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+        },
         changed_files: serde_json::from_str(&changed_files).unwrap_or_default(),
         review_note: row.get(15)?,
         reviewed_at: row.get(16)?,
@@ -1011,7 +1033,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<TapdCodexJob> {
 
 fn read_job(state: &DatabaseState, id: &str) -> Result<TapdCodexJob, String> {
     state.connect()?.query_row(
-        "SELECT id,item_key,item_id,workspace_id,repository_path,status,thread_id,output,error_message,baseline_head,baseline_worktree,result_head,test_summary,review_status,changed_files,review_note,reviewed_at,trigger_source,source_modified_at,trigger_reason,execution_mode,execution_block_reason,started_at,completed_at,test_required,process_report_path,created_at,updated_at FROM tapd_codex_jobs WHERE id=?1",
+        "SELECT id,item_key,item_id,workspace_id,repository_path,status,thread_id,output,error_message,baseline_head,baseline_worktree,result_head,test_summary,review_status,changed_files,review_note,reviewed_at,trigger_source,source_modified_at,trigger_reason,execution_mode,execution_block_reason,started_at,completed_at,test_required,process_report_path,created_at,updated_at,(SELECT status_json FROM tapd_review_steps s WHERE s.job_id=tapd_codex_jobs.id) FROM tapd_codex_jobs WHERE id=?1",
         [id],
         row_to_job,
     ).map_err(|error| error.to_string())
@@ -1543,6 +1565,10 @@ fn queue_auto_fix_jobs(
             continue;
         }
         let item = read_item(state, &candidate.item_key)?;
+        if review::awaiting_check(state, &item.item_key)? {
+            skipped += 1;
+            continue;
+        }
         if !project.trigger_statuses.is_empty()
             && !project
                 .trigger_statuses
@@ -2064,7 +2090,13 @@ pub async fn test_tapd_connection(
 pub async fn sync_tapd_items(
     state: tauri::State<'_, DatabaseState>,
 ) -> Result<TapdSyncSummary, String> {
-    let database = state.inner().clone();
+    let task = crate::diagnostics::Task::exclusive("tapd-sync", "TAPD 缺陷同步")?;
+    let result = sync_tapd_for_state(state.inner().clone()).await;
+    task.complete(&result, |summary| !summary.warnings.is_empty());
+    result
+}
+
+async fn sync_tapd_for_state(database: DatabaseState) -> Result<TapdSyncSummary, String> {
     let (credential, _) = credentials()?;
     let client = Client::builder()
         .timeout(Duration::from_secs(60))
@@ -2206,8 +2238,12 @@ pub fn list_tapd_items(
 pub fn list_tapd_codex_jobs(
     state: tauri::State<'_, DatabaseState>,
 ) -> Result<Vec<TapdCodexJob>, String> {
+    jobs_for_state(&state)
+}
+
+fn jobs_for_state(state: &DatabaseState) -> Result<Vec<TapdCodexJob>, String> {
     let connection = state.connect()?;
-    let mut statement = connection.prepare("SELECT id,item_key,item_id,workspace_id,repository_path,status,thread_id,output,error_message,baseline_head,baseline_worktree,result_head,test_summary,review_status,changed_files,review_note,reviewed_at,trigger_source,source_modified_at,trigger_reason,execution_mode,execution_block_reason,started_at,completed_at,test_required,process_report_path,created_at,updated_at FROM tapd_codex_jobs ORDER BY created_at DESC LIMIT 100").map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare("SELECT id,item_key,item_id,workspace_id,repository_path,status,thread_id,output,error_message,baseline_head,baseline_worktree,result_head,test_summary,review_status,changed_files,review_note,reviewed_at,trigger_source,source_modified_at,trigger_reason,execution_mode,execution_block_reason,started_at,completed_at,test_required,process_report_path,created_at,updated_at,(SELECT status_json FROM tapd_review_steps s WHERE s.job_id=tapd_codex_jobs.id) FROM tapd_codex_jobs WHERE id IN (SELECT id FROM tapd_codex_jobs ORDER BY created_at DESC,id LIMIT 100) OR id IN (SELECT job_id FROM tapd_review_steps WHERE EXISTS (SELECT 1 FROM json_each(status_json) WHERE json_extract(value,'$.state') IN ('failed','pending','unknown'))) ORDER BY created_at DESC,id").map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([], |row| row_to_job(row))
         .map_err(|error| error.to_string())?;
@@ -2232,6 +2268,10 @@ pub fn start_tapd_codex_job(
 ) -> Result<TapdCodexJob, String> {
     let database = state.inner().clone();
     let item = read_item(&database, &item_key)?;
+    let _guard = review::Guard::enter(&item.item_key)?;
+    if review::awaiting_check(&database, &item.item_key)? {
+        return Err("请先核对上一次 TAPD 回写。".into());
+    }
     validate_repository(&database, &repository_path)?;
     if additional_note.chars().count() > 4_000 {
         return Err("补充备注不能超过 4000 个字符。".into());
@@ -2271,8 +2311,9 @@ pub fn continue_tapd_codex_job(
     }
 
     let database = state.inner().clone();
+    let _guard = review::Guard::enter(&read_job(&database, &id)?.item_key)?;
     let job = read_job(&database, &id)?;
-    if job.status != "completed" {
+    if job.status != "completed" || job.review_status == "accepted" || review::needs_check(&job) {
         return Err("只有已完成的 Codex 结果可以继续修改。".into());
     }
     let thread_id = job
@@ -2334,8 +2375,9 @@ pub fn run_tapd_codex_job_tests(
     id: String,
 ) -> Result<TapdCodexJob, String> {
     let database = state.inner().clone();
+    let _guard = review::Guard::enter(&read_job(&database, &id)?.item_key)?;
     let job = read_job(&database, &id)?;
-    if job.status != "completed" {
+    if job.status != "completed" || job.review_status == "accepted" || review::needs_check(&job) {
         return Err("Codex 尚未完成，暂时不能运行项目测试。".into());
     }
     let test_command = database
@@ -2414,64 +2456,6 @@ pub fn run_tapd_codex_job_tests(
     read_job(&database, &id)
 }
 
-async fn mark_tapd_bug_completed(state: &DatabaseState, item: &TapdWorkItem) -> Result<(), String> {
-    if item.item_type != "bug" {
-        return Err(
-            "当前仅支持回写 TAPD 缺陷；任务和需求需要按各自工作流单独配置完成状态。".into(),
-        );
-    }
-    let project = project_by_id(state, &item.workspace_id)?;
-    let completion_status = project.completion_status.trim();
-    if item.status == completion_status || item.status_label == completion_status {
-        return Ok(());
-    }
-
-    let (credential, _) = credentials()?;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response =
-        authenticated_post_request(&client, &credential, format!("{TAPD_API_ROOT}/bugs"))
-            .form(&[
-                ("workspace_id", item.workspace_id.as_str()),
-                ("id", item.id.as_str()),
-                ("v_status", completion_status),
-            ])
-            .send()
-            .await
-            .map_err(|error| format!("更新 TAPD 缺陷状态失败：{error}"))?;
-    let http_status = response.status();
-    let body = response
-        .json::<Value>()
-        .await
-        .map_err(|error| format!("解析 TAPD 更新结果失败：{error}"))?;
-    if !http_status.is_success() || body.get("status").and_then(Value::as_i64) != Some(1) {
-        let info = text(body.get("info"));
-        let detail = if info.is_empty() {
-            format!("HTTP {http_status}")
-        } else {
-            info
-        };
-        if detail.to_ascii_lowercase().contains("no permission") {
-            return Err("TAPD 更新失败：个人访问令牌缺少 bug#write 权限，未执行本地归档。".into());
-        }
-        return Err(format!(
-            "TAPD 缺陷无法流转为“{completion_status}”：{detail}；未执行本地归档。"
-        ));
-    }
-
-    let now = Utc::now().to_rfc3339();
-    state
-        .connect()?
-        .execute(
-            "UPDATE tapd_work_items SET status=?1,status_label=?1,modified_at=?2,synced_at=?2,automation_version=?2 WHERE item_key=?3",
-            params![completion_status, now, item.item_key],
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
 fn validate_acceptance_test_gate(
     test_required: bool,
     test_summary: &str,
@@ -2499,18 +2483,13 @@ pub async fn review_tapd_codex_job(
         return Err("无效的确认结论。".into());
     }
     let database = state.inner().clone();
-    let job = read_job(&database, &review.id)?;
-    if job.status != "completed" {
-        return Err("只有已完成的 Codex 结果可以确认。".into());
-    }
     if review.decision == "accepted" {
-        validate_acceptance_test_gate(job.test_required, &job.test_summary, review.allow_untested)?;
-        let item = read_item(&database, &job.item_key)?;
-        mark_tapd_bug_completed(&database, &item).await?;
-        crate::codex::scan_codex_sessions_for_state(&database)?;
-        crate::git::scan_git_repositories_for_state(&database)?;
-        crate::reports::refresh_today_daily_for_state(&database)?;
-        crate::knowledge::sync_knowledge_for_state(&database)?;
+        return review::accept(database, review).await;
+    }
+    let _guard = review::Guard::enter(&read_job(&database, &review.id)?.item_key)?;
+    let job = read_job(&database, &review.id)?;
+    if job.status != "completed" || job.review_status == "accepted" || review::needs_check(&job) {
+        return Err("归档或核对中的结果不能再变更验收结论。".into());
     }
     let now = Utc::now().to_rfc3339();
     database
@@ -2965,6 +2944,233 @@ mod tests {
         let repeated = save_items(&state, &project, &[new_bug], true).unwrap();
         assert!(repeated.candidates.is_empty());
         drop(state);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn interrupted_acceptance_only_reads_remote_after_reopening_and_checks_workspace() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir = std::env::temp_dir().join(format!("tapd-recovery-{}", Uuid::new_v4()));
+        let repo = dir.join("sample");
+        std::fs::create_dir_all(&repo).unwrap();
+        let path = dir.join("workbench.sqlite3");
+        let db = test_database(path.clone());
+        register_repository(&db, &repo, "npm test");
+        let project = project_by_id(&db, WORKSPACE_ID).unwrap();
+        let item = test_item(WORKSPACE_ID, "receipt", "new");
+        save_items(&db, &project, std::slice::from_ref(&item), false).unwrap();
+        let job = create_job_record(
+            &db,
+            &item,
+            &repo.to_string_lossy(),
+            "manual",
+            &item.modified_at,
+            "人工验收",
+            false,
+        )
+        .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tapd_codex_jobs SET status='completed' WHERE id=?1",
+                [&job.id],
+            )
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/bugs", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for phase in 0..3 {
+                let start = std::time::Instant::now();
+                let mut stream = loop {
+                    if let Ok((stream, _)) = listener.accept() {
+                        break stream;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(12));
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if phase == 0 {
+                    assert!(line.starts_with("POST /bugs "));
+                } else {
+                    assert!(line.starts_with("GET /bugs?"));
+                    assert!(
+                        line.contains(&format!("workspace_id={WORKSPACE_ID}"))
+                            && line.contains("id=receipt")
+                    );
+                }
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                // 模拟已收到回写但连接在返回处理结果前断开。
+                if phase == 0 {
+                    continue;
+                }
+                let workspace = if phase == 1 { "other" } else { WORKSPACE_ID };
+                let body=serde_json::json!({"status":1,"data":[{"Bug":{"workspace_id":workspace,"id":"receipt","status":"resolved"}}]}).to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
+            }
+        });
+        let credential = TapdCredential {
+            auth_mode: "token".into(),
+            api_user: String::new(),
+            api_password: String::new(),
+            access_token: "fixture".into(),
+        };
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(6))
+            .build()
+            .unwrap();
+        let submit = |db: &DatabaseState, verify_only: bool| {
+            let saved = read_job(db, &job.id).unwrap();
+            let review = TapdJobReview {
+                id: job.id.clone(),
+                decision: "accepted".into(),
+                note: if verify_only {
+                    "".into()
+                } else {
+                    "已人工复核".into()
+                },
+                allow_untested: false,
+                verify_only,
+                expected_status: None,
+            };
+            tauri::async_runtime::block_on(review::resolve_with(
+                db,
+                &saved,
+                &item,
+                &review,
+                &client,
+                &credential,
+                &url,
+            ))
+        };
+        assert!(submit(&db, false).is_err());
+        drop(db);
+        let reopened = DatabaseState::new(path).unwrap();
+        assert!(submit(&reopened, true).unwrap_err().contains("同项目"));
+        let pending = read_job(&reopened, &job.id).unwrap();
+        assert!(review::needs_check(&pending));
+        assert_eq!(pending.review_note, "已人工复核");
+        let target = submit(&reopened, true).unwrap();
+        assert_eq!(target, "已解决");
+        review::archive(&reopened, &pending, "", &target).unwrap();
+        assert_eq!(
+            read_job(&reopened, &job.id).unwrap().review_note,
+            "已人工复核"
+        );
+        server.join().unwrap();
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn review_retries_only_missing_local_steps_and_preserves_locked_report() {
+        let directory = std::env::temp_dir().join(format!("tapd-review-{}", Uuid::new_v4()));
+        let repository = directory.join("sample");
+        std::fs::create_dir_all(&repository).unwrap();
+        let db = test_database(directory.join("workbench.sqlite3"));
+        register_repository(&db, &repository, "npm test");
+        let project = project_by_id(&db, WORKSPACE_ID).unwrap();
+        let item = test_item(WORKSPACE_ID, "review-sample", "new");
+        save_items(&db, &project, std::slice::from_ref(&item), false).unwrap();
+        set_project_synced_at(&db, WORKSPACE_ID, &item.synced_at);
+        let job = create_job_record(
+            &db,
+            &item,
+            &repository.to_string_lossy(),
+            "manual",
+            &item.modified_at,
+            "人工发送",
+            false,
+        )
+        .unwrap();
+        let guard = review::Guard::enter(&job.item_key).unwrap();
+        assert!(review::Guard::enter(&job.item_key).is_err());
+        assert!(review::Guard::enter("other:review-sample").is_ok());
+        drop(guard);
+        assert!(review::resume_with(&db, &job.id, |_, _, _| unreachable!()).is_err());
+        assert!(review::archive(&db, &job, "", "已解决").is_err());
+        db.connect().unwrap().execute("UPDATE tapd_codex_jobs SET status='completed',test_summary='项目测试通过' WHERE id=?1",[&job.id]).unwrap();
+        let job = read_job(&db, &job.id).unwrap();
+        review::begin_write(&db, &job, "已解决", " 核对通过 ").unwrap();
+        assert!(review::begin_write(&db, &job, "已解决", "不能覆盖").is_err());
+        assert!(review::needs_check(&jobs_for_state(&db).unwrap()[0]));
+        assert!(review::awaiting_check(&db, &job.item_key).unwrap());
+        assert!(!review::awaiting_check(&db, "other:review-sample").unwrap());
+        let job = read_job(&db, &job.id).unwrap();
+        assert_eq!(job.review_note, "核对通过");
+        review::archive(&db, &job, "", "已解决").unwrap();
+        assert!(review::archive(&db, &job, "第二次", "已解决").is_err());
+        let current = list_tapd_items_for_state(&db, WORKSPACE_ID).unwrap();
+        assert_eq!(current[0].synced_at, item.synced_at);
+        assert_eq!(current[0].status_label, "已解决");
+        let mut ran = vec![];
+        let failed = review::resume_with(&db, &job.id, |_, _, key| {
+            ran.push(key.to_owned());
+            if key == "git" {
+                Err("匿名故障".into())
+            } else {
+                Ok("done")
+            }
+        })
+        .unwrap();
+        assert_eq!(failed.review_status, "accepted");
+        assert_eq!(failed.review_note, "核对通过");
+        assert_eq!(ran, ["codex", "git", "knowledge", "inbox"]);
+        assert_eq!(failed.review_steps[2].state, "failed");
+        assert_eq!(failed.review_steps[3].state, "pending");
+        let day = chrono::DateTime::parse_from_rfc3339(failed.reviewed_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .date_naive()
+            .to_string();
+        db.connect().unwrap().execute("INSERT INTO reports(id,report_type,period_start,period_end,title,status,created_at,updated_at,content_markdown) VALUES('locked','daily',?1,?1,'日报','locked','a','a','人工正文')",[day]).unwrap();
+        ran.clear();
+        let fixed = review::resume_with(&db, &job.id, |db, job, key| {
+            ran.push(key.to_owned());
+            if key == "report" {
+                review::local_step(db, job, key)
+            } else {
+                Ok("done")
+            }
+        })
+        .unwrap();
+        assert_eq!(ran, ["git", "report"]);
+        assert_eq!(fixed.review_steps[3].state, "skipped");
+        assert!(fixed
+            .review_steps
+            .iter()
+            .all(|s| s.state == "done" || s.state == "skipped"));
+        assert_eq!(
+            db.connect()
+                .unwrap()
+                .query_row(
+                    "SELECT content_markdown FROM reports WHERE id='locked'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "人工正文"
+        );
+        review::resume_with(&db, &job.id, |_, _, _| unreachable!()).unwrap();
+        drop(db);
         let _ = std::fs::remove_dir_all(directory);
     }
 

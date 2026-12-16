@@ -1,8 +1,10 @@
+mod extraction;
+
 use crate::{
     database::DatabaseState,
     reports::{
         clean_excerpt, clean_knowledge_excerpt, is_low_value_process, is_meaningful_work_text,
-        project_label, simplify_work_item,
+        simplify_work_item,
     },
 };
 use chrono::Utc;
@@ -30,6 +32,12 @@ pub struct KnowledgeItem {
     pub source_id: Option<String>,
     pub tags: String,
     pub confirmed: bool,
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
+    pub stale_reason: String,
+    #[serde(default)]
+    pub mapped_project: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -85,6 +93,7 @@ struct ConversationKnowledge {
     outcome_score: i32,
 }
 
+#[derive(Serialize, Deserialize)]
 struct GeneratedKnowledge {
     id: String,
     kind: String,
@@ -825,84 +834,37 @@ fn build_knowledge(fact: &ConversationKnowledge) -> Option<GeneratedKnowledge> {
 }
 
 pub fn sync_knowledge_for_state(state: &DatabaseState) -> Result<KnowledgeSyncSummary, String> {
-    let mut connection = state.connect()?;
-    let facts = {
-        let mut statement = connection
-            .prepare(
-                "SELECT c.id,COALESCE(NULLIF(c.title,''),'未命名会话'),COALESCE(NULLIF(c.project_override,''),COALESCE(NULLIF(c.cwd,''),'未归类项目')),
-                 c.archived,m.role,m.content
-                 FROM conversations c LEFT JOIN conversation_messages m ON m.conversation_id=c.id
-                 ORDER BY c.id,m.source_index",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)? != 0,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            })
-            .map_err(|error| error.to_string())?;
-        let mut facts = Vec::<ConversationKnowledge>::new();
-        let mut indexes = HashMap::<String, usize>::new();
-        for row in rows {
-            let (id, title, project, archived, role, content) =
-                row.map_err(|error| error.to_string())?;
-            let index = *indexes.entry(id.clone()).or_insert_with(|| {
-                facts.push(ConversationKnowledge {
-                    id: id.clone(),
-                    title: clean_excerpt(&title, 100),
-                    project: project_label(&project),
-                    archived,
-                    current_request: String::new(),
-                    outcome_request: String::new(),
-                    outcome: String::new(),
-                    outcome_score: -100,
-                });
-                facts.len() - 1
-            });
-            let Some(role) = role else { continue };
-            let Some(content) = content else { continue };
-            let excerpt = if role == "user" {
-                simplify_work_item(&clean_excerpt(&content, 220))
-            } else {
-                simplify_work_item(&clean_knowledge_excerpt(&content, 4000))
-            };
-            if !is_meaningful_work_text(&excerpt) {
-                continue;
-            }
-            if role == "user" {
-                facts[index].current_request.clear();
-                if !is_low_value_knowledge_request(&excerpt) {
-                    facts[index].current_request = excerpt;
-                }
-            } else if role == "assistant" {
-                let score = knowledge_candidate_score(&excerpt);
-                if score > facts[index].outcome_score
-                    && !facts[index].current_request.trim().is_empty()
-                {
-                    facts[index].outcome = excerpt;
-                    facts[index].outcome_request = facts[index].current_request.clone();
-                    facts[index].outcome_score = score;
-                }
-            }
-        }
-        facts
-    };
+    static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    crate::diagnostics::run_task("knowledge-sync", "知识整理", || {
+        extract_knowledge(state)
+    })
+}
 
+fn extract_knowledge(state: &DatabaseState) -> Result<KnowledgeSyncSummary, String> {
+    let mut connection = state.connect()?;
+    let mut batch = extraction::read(&connection)?;
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    batch.cache(&transaction)?;
+    let candidates = std::mem::take(&mut batch.candidates);
+    let summary = store_candidates(&transaction, batch.scanned, candidates)?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(summary)
+}
+
+fn store_candidates(
+    transaction: &rusqlite::Transaction<'_>,
+    scanned: usize,
+    candidates: Vec<GeneratedKnowledge>,
+) -> Result<KnowledgeSyncSummary, String> {
     let mut summary = KnowledgeSyncSummary {
-        conversations_scanned: facts.len(),
+        conversations_scanned: scanned,
         ..KnowledgeSyncSummary::default()
     };
     let mut deduplicated = HashMap::<(String, String), GeneratedKnowledge>::new();
-    for fact in &facts {
-        let Some(item) = build_knowledge(fact) else {
-            continue;
-        };
+    for item in candidates {
         let key = (item.project.clone(), item.title.clone());
         if deduplicated
             .get(&key)
@@ -912,7 +874,7 @@ pub fn sync_knowledge_for_state(state: &DatabaseState) -> Result<KnowledgeSyncSu
         }
     }
     let manual_keys = {
-        let mut statement = connection
+        let mut statement = transaction
             .prepare("SELECT COALESCE(project,''),title FROM knowledge_items WHERE source_type='manual' OR id NOT LIKE 'auto:%'")
             .map_err(|error| error.to_string())?;
         let rows = statement
@@ -920,7 +882,9 @@ pub fn sync_knowledge_for_state(state: &DatabaseState) -> Result<KnowledgeSyncSu
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|error| error.to_string())?;
-        rows.filter_map(Result::ok)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+            .into_iter()
             .map(|(project, title)| canonical_key(&project, &title))
             .collect::<HashSet<_>>()
     };
@@ -934,31 +898,42 @@ pub fn sync_knowledge_for_state(state: &DatabaseState) -> Result<KnowledgeSyncSu
             .then(left.title.cmp(&right.title))
     });
 
-    let transaction = connection
-        .transaction()
-        .map_err(|error| error.to_string())?;
     let now = Utc::now().to_rfc3339();
     let mut active_ids = HashSet::new();
     for item in generated {
         active_ids.insert(item.id.clone());
         let existing = transaction
             .query_row(
-                "SELECT title,content,tags FROM knowledge_items WHERE id=?1",
+                "SELECT title,content,tags,automatic,source_id FROM knowledge_catalog WHERE id=?1",
                 [&item.id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        if let Some((title, content, tags)) = existing.as_ref() {
+        if let Some((title, content, tags, automatic, source)) = existing.as_ref() {
+            if !automatic {
+                extraction::record_source(transaction, &item)?;
+                continue;
+            }
+            if title == &item.title
+                && content == &item.content
+                && tags == &item.tags
+                && source.as_ref() == Some(&item.source_id)
+            {
+                extraction::record_source(transaction, &item)?;
+                continue;
+            }
             if title != &item.title || content != &item.content || tags != &item.tags {
                 save_version(
-                    &transaction,
+                    transaction,
                     &item.id,
                     title,
                     content,
@@ -971,8 +946,8 @@ pub fn sync_knowledge_for_state(state: &DatabaseState) -> Result<KnowledgeSyncSu
         transaction
             .execute(
                 "INSERT INTO knowledge_items(id,kind,title,content,project,source_type,source_id,tags,confirmed,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,'conversation',?6,?7,1,?8,?8)
-                 ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,title=excluded.title,content=excluded.content,project=excluded.project,source_id=excluded.source_id,tags=excluded.tags,updated_at=excluded.updated_at",
+                 VALUES(?1,?2,?3,?4,?5,'conversation',?6,?7,0,?8,?8)
+                 ON CONFLICT(id) DO UPDATE SET confirmed=0,kind=excluded.kind,title=excluded.title,content=excluded.content,project=excluded.project,source_id=excluded.source_id,tags=excluded.tags,updated_at=excluded.updated_at",
                 params![
                     item.id,
                     item.kind,
@@ -985,6 +960,7 @@ pub fn sync_knowledge_for_state(state: &DatabaseState) -> Result<KnowledgeSyncSu
                 ],
             )
             .map_err(|error| error.to_string())?;
+        extraction::record_source(transaction, &item)?;
         summary.items_generated += 1;
         match item.kind.as_str() {
             "decision" => summary.decisions += 1,
@@ -1000,16 +976,18 @@ pub fn sync_knowledge_for_state(state: &DatabaseState) -> Result<KnowledgeSyncSu
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|error| error.to_string())?;
-        rows.filter_map(Result::ok)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+            .into_iter()
             .filter(|id| !active_ids.contains(id))
             .collect::<Vec<_>>()
     };
     for id in stale_ids {
         transaction
-            .execute("DELETE FROM knowledge_items WHERE id=?1", [id])
+            .execute("INSERT INTO knowledge_review(knowledge_id,source_hash) VALUES(?1,'missing')
+                     ON CONFLICT(knowledge_id) DO UPDATE SET source_hash='missing' WHERE source_hash IS NOT 'missing'", [id])
             .map_err(|error| error.to_string())?;
     }
-    transaction.commit().map_err(|error| error.to_string())?;
     Ok(summary)
 }
 
@@ -1027,30 +1005,44 @@ pub async fn sync_knowledge(
 pub fn list_knowledge(
     state: tauri::State<'_, DatabaseState>,
 ) -> Result<Vec<KnowledgeItem>, String> {
-    let connection = state.connect()?;
-    let mut statement = connection.prepare(
-        "SELECT id,kind,title,content,project,source_type,source_id,tags,confirmed,created_at,updated_at
-         FROM knowledge_items ORDER BY confirmed DESC,updated_at DESC",
-    ).map_err(|error| error.to_string())?;
+    read_items(&*state.connect()?)
+}
+
+fn knowledge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeItem> {
+    Ok(KnowledgeItem {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        title: row.get(2)?,
+        content: row.get(3)?,
+        project: row.get(4)?,
+        source_type: row.get(5)?,
+        source_id: row.get(6)?,
+        tags: row.get(7)?,
+        confirmed: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+        automatic: row.get(11)?,
+        stale_reason: row.get(12)?,
+        mapped_project: row.get(13)?,
+    })
+}
+
+const KNOWLEDGE_SELECT:&str="SELECT id,kind,title,content,project,source_type,source_id,tags,confirmed AND NOT automatic AS verified,
+    created_at,updated_at,automatic,stale_reason,workspace_project(project,project)
+    FROM knowledge_catalog";
+
+fn read_items(connection: &rusqlite::Connection) -> Result<Vec<KnowledgeItem>, String> {
+    crate::project_identity::register_project_lookup(connection)?;
+    let mut statement = connection
+        .prepare(&format!(
+            "{KNOWLEDGE_SELECT} ORDER BY stale_reason='' DESC,verified DESC,updated_at DESC,id"
+        ))
+        .map_err(|e| e.to_string())?;
     let rows = statement
-        .query_map([], |row| {
-            Ok(KnowledgeItem {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                title: row.get(2)?,
-                content: row.get(3)?,
-                project: row.get(4)?,
-                source_type: row.get(5)?,
-                source_id: row.get(6)?,
-                tags: row.get(7)?,
-                confirmed: row.get(8)?,
-                created_at: row.get(9)?,
-                updated_at: row.get(10)?,
-            })
-        })
-        .map_err(|error| error.to_string())?;
+        .query_map([], knowledge_row)
+        .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1073,26 +1065,36 @@ pub fn save_knowledge_for_state(
         item.id = Uuid::new_v4().to_string();
         item.created_at = now.clone();
     }
-    item.updated_at = now;
+    let expected = std::mem::replace(&mut item.updated_at, now);
     let mut connection = state.connect()?;
+    crate::project_identity::register_project_lookup(&connection)?;
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
     let existing = transaction
         .query_row(
-            "SELECT title,content,tags FROM knowledge_items WHERE id=?1",
+            "SELECT title,content,tags,updated_at FROM knowledge_items WHERE id=?1",
             [&item.id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| error.to_string())?;
-    if let Some((title, content, tags)) = existing.as_ref() {
+    if existing
+        .as_ref()
+        .map(|row| row.3.as_str())
+        .unwrap_or_default()
+        != expected
+    {
+        return Err("知识已更新或移除，请刷新后核对。当前编辑内容仍在。".into());
+    }
+    if let Some((title, content, tags, _)) = existing.as_ref() {
         if title != &item.title || content != &item.content || tags != &item.tags {
             save_version(
                 &transaction,
@@ -1111,6 +1113,20 @@ pub fn save_knowledge_for_state(
          ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,title=excluded.title,content=excluded.content,project=excluded.project,source_type=excluded.source_type,source_id=excluded.source_id,tags=excluded.tags,confirmed=excluded.confirmed,updated_at=excluded.updated_at",
         params![item.id,item.kind,item.title,item.content,item.project,item.source_type,item.source_id,item.tags,item.confirmed,item.created_at,item.updated_at],
     ).map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT INTO knowledge_review(knowledge_id,manual) VALUES(?1,1)
+        ON CONFLICT(knowledge_id) DO UPDATE SET manual=1,reviewed_hash=source_hash",
+            [&item.id],
+        )
+        .map_err(|e| e.to_string())?;
+    let item = transaction
+        .query_row(
+            &format!("{KNOWLEDGE_SELECT} WHERE id=?1"),
+            [&item.id],
+            knowledge_row,
+        )
+        .map_err(|e| e.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(item)
 }
@@ -1338,13 +1354,16 @@ pub fn start_knowledge_codex_job(
     if !allowed {
         return Err("只能选择项目资产中已经识别的本地项目。".to_string());
     }
-    let item = connection.query_row(
-        "SELECT id,kind,title,content,project,source_type,source_id,tags,confirmed,created_at,updated_at FROM knowledge_items WHERE id=?1",
-        [&knowledge_id],
-        |row| Ok(KnowledgeItem { id: row.get(0)?, kind: row.get(1)?, title: row.get(2)?, content: row.get(3)?, project: row.get(4)?, source_type: row.get(5)?, source_id: row.get(6)?, tags: row.get(7)?, confirmed: row.get(8)?, created_at: row.get(9)?, updated_at: row.get(10)? }),
-    ).map_err(|_| "知识不存在。".to_string())?;
-    if !item.confirmed {
-        return Err("请先确认这条知识，再发送给 Codex。".to_string());
+    crate::project_identity::register_project_lookup(&connection)?;
+    let item = connection
+        .query_row(
+            &format!("{KNOWLEDGE_SELECT} WHERE id=?1"),
+            [&knowledge_id],
+            knowledge_row,
+        )
+        .map_err(|_| "知识不存在。".to_string())?;
+    if !item.confirmed || !item.stale_reason.is_empty() {
+        return Err("请先复核并确认这条知识，再发送给 Codex。".to_string());
     }
     crate::codex_video::resolve_codex_cli()?;
     let id = Uuid::new_v4().to_string();
