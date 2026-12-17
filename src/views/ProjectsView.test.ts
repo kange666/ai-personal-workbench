@@ -13,6 +13,7 @@ const backend = vi.hoisted(() => ({
   stageGitRepositoryChanges: vi.fn(), smartSyncGitRepository: vi.fn(),
   generateCommitPlan: vi.fn(), commitGitPlanGroup: vi.fn(), pushGitRepository: vi.fn(),
   openRepositoryInEditor: vi.fn(),
+  setRepositoryPinned: vi.fn(), openRepositoryRuntimeUrl: vi.fn(), stopRepositoryProject: vi.fn(), pullGitRepository: vi.fn(),
 }));
 vi.mock("../services/backend", async (importOriginal) => ({
   ...await importOriginal<typeof import("../services/backend")>(),
@@ -82,7 +83,154 @@ beforeEach(() => {
 });
 afterEach(() => {
   wrapper?.unmount();
+  localStorage.removeItem("workbench-projects-layout");
   vi.useRealTimers();
+});
+
+describe("项目资产置顶卡片", () => {
+  async function cards() {
+    await renderView();
+    await wrapper.findAll(".project-layout button")[1].trigger("click");
+  }
+  const names = () => wrapper.findAll(".project-name strong").map(node => node.text());
+
+  it("列表保留搜索和快捷视图，卡片跨页仅包含可见置顶项目，含长期未维护项目", async () => {
+    const items = Array.from({ length: 7 }, (_, i) => ({
+      ...asset(), path: projectPath + i, name: "项目" + i, isPinned: i !== 1, isHidden: i === 3,
+      lastActivityAt: i === 0 ? "2020-01-01" : new Date().toISOString(),
+    }));
+    backend.listRepositoryAssets.mockResolvedValue(items);
+    await renderView();
+    expect(wrapper.find(".pinned-grid").exists()).toBe(false);
+    await wrapper.get(".asset-toolbar input").setValue("项目1");
+    await wrapper.findAll(".project-layout button")[1].trigger("click");
+    expect(names()).toEqual(["项目0", "项目2", "项目4", "项目5"]);
+    expect(wrapper.find(".asset-metrics").exists()).toBe(false);
+    expect(wrapper.find(".asset-workspace").exists()).toBe(false);
+    expect(backend.getRepositoryAssetDetails).not.toHaveBeenCalled();
+    expect(backend.getGitRepositoryStatus).not.toHaveBeenCalled();
+    expect(backend.fetchGitRepository).not.toHaveBeenCalled();
+    await wrapper.get('[aria-label="下一页置顶项目"]').trigger("click");
+    expect(names()).toEqual(["项目6"]);
+    await wrapper.get(".star").trigger("click");
+    await flushPromises();
+    expect(backend.setRepositoryPinned).toHaveBeenCalledWith(projectPath + "6", false);
+    expect(names()).toEqual(["项目0", "项目2", "项目4", "项目5"]);
+    expect(wrapper.find(".card-pages").exists()).toBe(false);
+    await wrapper.findAll(".project-layout button")[0].trigger("click");
+    expect((wrapper.get(".asset-toolbar input").element as HTMLInputElement).value).toBe("项目1");
+    expect(wrapper.findAll("tbody tr")).toHaveLength(1);
+    await wrapper.get(".pin-button").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".pin-button").classes()).toContain("active");
+    expect(backend.setRepositoryPinned).toHaveBeenCalledWith(projectPath + "1", true);
+  });
+
+  it("空卡片可直接添加置顶，保存失败不移除项目，按路径区分同名仓库", async () => {
+    backend.listRepositoryAssets.mockResolvedValue([{...asset(),isPinned:false}, {...asset(),path:"D:/other",isPinned:false}]);
+    await cards();
+    expect(names()).toEqual([]);
+    await wrapper.get(".pin-empty").trigger("click");
+    await wrapper.get(".pin-tools input").setValue("other");
+    await wrapper.get(".pin-options button").trigger("click");
+    await flushPromises();
+    expect(backend.setRepositoryPinned).toHaveBeenCalledWith("D:/other",true);
+    await wrapper.get('[aria-label="关闭项目管理"]').trigger("click");
+    expect(wrapper.get(".project-name").text()).toContain("D:/other");
+    backend.setRepositoryPinned.mockRejectedValueOnce(new Error("置顶写入失败"));
+    await wrapper.get(".star").trigger("click");
+    await flushPromises();
+    expect(names()).toEqual(["示例项目"]);
+    expect(wrapper.text()).toContain("置顶写入失败");
+  });
+
+  it("恢复卡片偏好，读取失败时不会误报未置顶", async () => {
+    localStorage.setItem("workbench-projects-layout","cards");
+    backend.listRepositoryAssets.mockRejectedValueOnce(new Error("读取失败"));
+    await renderView();
+    expect(wrapper.text()).toContain("项目读取失败");
+    expect(wrapper.find(".pin-empty").exists()).toBe(false);
+    await wrapper.get(".empty-state button").trigger("click");
+    await flushPromises();
+    expect(names()).toEqual(["示例项目"]);
+  });
+
+  it("名称、分类、运行地址、启停、编辑器和分支连接到当前项目", async () => {
+    backend.listRunningRepositoryProjects.mockResolvedValue([{ projectPath:projectPath, localUrl:"http://localhost:5151", status:"running", startedAt:new Date().toISOString() }]);
+    backend.stopRepositoryProject.mockResolvedValue({ message:"已停止" });
+    await cards();
+    await wrapper.get(".address").trigger("click");
+    expect(backend.openRepositoryRuntimeUrl).toHaveBeenCalledWith("http://localhost:5151");
+    await wrapper.get(".editor").trigger("click");
+    expect(backend.openRepositoryInEditor).toHaveBeenCalledWith(projectPath);
+    await wrapper.get(".launch").trigger("click");
+    expect(backend.stopRepositoryProject).toHaveBeenCalledWith(projectPath);
+    await flushPromises();
+    await wrapper.get(".category").trigger("click");
+    expect(wrapper.get(".category-editor-dialog").text()).toContain("示例项目");
+    await wrapper.get(".category-editor-dialog .icon-button").trigger("click");
+    await wrapper.get(".branch").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".branch-picker-dialog").text()).toContain("feature");
+    await wrapper.get(".branch-picker-dialog").trigger("keydown.esc");
+    await wrapper.get(".project-name").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".drawer-project-title").text()).toContain(projectPath);
+    expect(backend.fetchGitRepository).not.toHaveBeenCalled();
+  });
+
+  it("卡片提交沿用审核区，不自动暂存、生成建议或推送；最近提交按实际记录展示", async () => {
+    backend.listRepositoryAssets.mockResolvedValue([{...asset(),lastCommitSubject:"优化筛选",lastCommitAt:"2026-01-01"}]);
+    backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({
+      hasUncommittedChanges: true,
+      changedFiles: [{ path: "src/a.ts", indexStatus: "M", worktreeStatus: "M", label: "部分暂存" }],
+    }));
+    await cards();
+    expect(wrapper.get(".latest").text()).toContain("优化筛选");
+    await wrapper.get(".commit").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".git-dashboard").text()).toContain("部分已暂存");
+    expect(wrapper.find('.manual-commit-editor textarea').exists()).toBe(true);
+    expect(backend.stageGitRepositoryChanges).not.toHaveBeenCalled();
+    expect(backend.generateCommitPlan).not.toHaveBeenCalled();
+    expect(backend.commitGitPlanGroup).not.toHaveBeenCalled();
+    expect(backend.pushGitRepository).not.toHaveBeenCalled();
+  });
+
+  it("卡片确认时分支已变更，更新状态并停止本次推送", async () => {
+    const remote = {remoteUrl:"https://example.invalid/demo",upstream:"origin/main",ahead:1};
+    backend.getGitRepositoryStatus.mockResolvedValue(gitStatus(remote));
+    await cards();
+    await wrapper.get(".tools .push").trigger("click");
+    await flushPromises();
+    backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({...remote,currentBranch:"release",upstream:"origin/release"}));
+    await wrapper.get(".remote-choice .primary").trigger("click");
+    await flushPromises();
+    expect(backend.pushGitRepository).not.toHaveBeenCalled();
+    expect(wrapper.get(".remote-choice").text()).toContain("release");
+    expect(wrapper.get(".drawer-git-feedback").text()).toContain("重新核对");
+  });
+
+  it.each(["pull","push"])("卡片 %s 在明确确认前不会执行，取消可返回完整 Git 操作", async action => {
+    backend.getGitRepositoryStatus.mockResolvedValue(gitStatus({remoteUrl:"https://example.invalid/demo",upstream:"origin/main",ahead:1,behind:1}));
+    backend.pullGitRepository.mockResolvedValue({message:"完成",output:""});
+    await cards();
+    await wrapper.get(".tools ." + action).trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".remote-choice").text()).toContain("origin/main");
+    await wrapper.get(".remote-choice .secondary").trigger("click");
+    expect(wrapper.find(".git-remote-actions").exists()).toBe(true);
+    await wrapper.get(".drawer-action-button.close").trigger("click");
+    await wrapper.get(".tools ." + action).trigger("click");
+    await flushPromises();
+    expect(backend.pushGitRepository).not.toHaveBeenCalled();
+    expect(backend.pullGitRepository).not.toHaveBeenCalled();
+    await wrapper.get(".remote-choice .primary").trigger("click");
+    await flushPromises();
+    expect(backend.pushGitRepository).toHaveBeenCalledTimes(action === "push" ? 1 : 0);
+    expect(backend.pullGitRepository).toHaveBeenCalledTimes(action === "pull" ? 1 : 0);
+    expect((action === "push" ? backend.pushGitRepository : backend.pullGitRepository)).toHaveBeenCalledWith(projectPath);
+  });
 });
 
 describe("项目资产列表操作", () => {

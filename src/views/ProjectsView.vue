@@ -4,6 +4,7 @@ import { publicError, copyReason } from "../utils/feedback";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import ProjectWorkspace from "../components/ProjectWorkspace.vue";
+import ProjectAssetCard, { type CardSection } from "../components/ProjectAssetCard.vue";
 import {
   abortGitRepositoryMerge,
   clearGitDefaultCredential,
@@ -162,6 +163,45 @@ const form = reactive<RepositoryAssetUpdate>({
 
 const visibleAssets = computed(() => assets.value.filter((item) => !item.isHidden));
 const hiddenAssets = computed(() => assets.value.filter((item) => item.isHidden));
+const layoutKey = "workbench-projects-layout";
+const cardPageSize = 4;
+const cardPage = ref(1);
+const showPinManager = ref(false);
+const pinSearch = ref("");
+const pinSaving = ref("");
+const assetLoadState = ref<"pending" | "ready" | "failed">("pending");
+const assetDrawer = ref<HTMLElement | null>(null);
+const remoteChoice = ref<"pull" | "push" | null>(null);
+const preparingRemote = ref(false);
+const cardRemoteBlocked = computed(() => {
+  const status = gitStatus.value;
+  if (!status || !status.remoteUrl || loading.value || preparingRemote.value || autoFetchingRemote.value) return true;
+  return remoteChoice.value === "push" ? !canPush.value : !!smartReview.value || !status.upstream || status.hasUncommittedChanges || status.mergeInProgress;
+});
+
+function savedLayout() {
+  try { return localStorage.getItem(layoutKey) === "cards"; }
+  catch { return false; }
+}
+const cardLayout = ref(savedLayout());
+function changeLayout(cards: boolean) {
+  cardLayout.value = cards;
+  try { localStorage.setItem(layoutKey, cards ? "cards" : "list"); }
+  catch { /* 存储不可用时，本次切换仍然生效。 */ }
+}
+// 独立于列表的时间、搜索和状态筛选，长期未维护的置顶项目也应可见。
+const pinnedAssets = computed(() => visibleAssets.value.filter(item => item.isPinned));
+const cardPageCount = computed(() => Math.max(1, Math.ceil(pinnedAssets.value.length / cardPageSize)));
+watch(cardPageCount, count => { cardPage.value = Math.min(cardPage.value, count); });
+const cardAssets = computed(() => pinnedAssets.value.slice((cardPage.value - 1) * cardPageSize, cardPage.value * cardPageSize));
+const pinOptions = computed(() => {
+  const keyword = pinSearch.value.trim().toLowerCase();
+  return visibleAssets.value.filter(item => !keyword || [item.name, item.path, item.category].some(value => value.toLowerCase().includes(keyword)));
+});
+function openPinManager() {
+  pinSearch.value = "";
+  showPinManager.value = true;
+}
 const categories = computed(() => Array.from(new Set(visibleAssets.value.map((item) => item.category.trim() || "待确认"))).sort((left, right) => left === "待确认" ? 1 : right === "待确认" ? -1 : left.localeCompare(right, "zh-CN")));
 const runtimeMap = computed(() => new Map(runningProcesses.value.map((item) => [item.projectPath, item])));
 const stageableFiles = computed(() => gitStatus.value?.changedFiles.filter(hasUnstagedFile) ?? []);
@@ -368,11 +408,16 @@ function discardStaleCommitPlan() {
 }
 
 async function load() {
-  if (!isTauriRuntime()) return;
+  if (!isTauriRuntime()) { assetLoadState.value = "failed"; return; }
   loading.value = true; error.value = "";
+  if (!assets.value.length) assetLoadState.value = "pending";
   try {
     assets.value = await listRepositoryAssets();
-  } catch (cause) { error.value = String(cause); } finally { loading.value = false; }
+    assetLoadState.value = "ready";
+  } catch (cause) {
+    error.value = String(cause);
+    if (!assets.value.length) assetLoadState.value = "failed";
+  } finally { loading.value = false; }
 }
 async function refreshRuntime() {
   if (!isTauriRuntime()) return;
@@ -414,6 +459,7 @@ async function loadGitStatus(path: string) {
   const sameBranch = previous?.repositoryPath === path && previous.currentBranch === status.currentBranch;
   const invalidated = !sameBranch || previous.stagedRevision !== status.stagedRevision;
   gitStatus.value = status;
+  if (cardLayout.value) applyBranchStatus(status);
   const changedPaths = new Set(status.changedFiles.map(file => file.path));
   selectedStageFiles.value = sameBranch ? selectedStageFiles.value.filter(file => changedPaths.has(file)) : [];
   // 保留勾选，但不复用过时的文件差异。
@@ -446,6 +492,7 @@ function autoFetchRemoteStatus(path: string) {
       const next = await getGitRepositoryStatus(path);
       if (selected.value?.path !== path || gitStatus.value?.currentBranch !== next.currentBranch) return;
       Object.assign(gitStatus.value, { ahead: next.ahead, behind: next.behind, upstream: next.upstream, remoteBranches: next.remoteBranches });
+      if (cardLayout.value) applyBranchStatus(gitStatus.value);
       remoteRefreshNote.value = next.behind ? `发现 ${next.behind} 个远程新提交，可以拉取。` : "远程状态已更新，当前没有新代码。";
     } catch (cause) {
       if (selected.value?.path !== path) return;
@@ -492,8 +539,10 @@ function closeAsset() {
   assetRequest++;
   statusRequest++;
   selected.value = null;
+  remoteChoice.value = null;
 }
 async function openAsset(item: RepositoryAsset, tab: "overview" | "relations" | "git" = "overview", refreshRemote = true) {
+  remoteChoice.value = null;
   const request = ++assetRequest;
   const assetChanged = selected.value?.path !== item.path;
   if (assetChanged) {
@@ -544,6 +593,57 @@ async function openAsset(item: RepositoryAsset, tab: "overview" | "relations" | 
     error.value = String(cause);
   }
 }
+async function openCardSection(item: RepositoryAsset, section: CardSection) {
+  const tab = section === "overview" || section === "logs" ? "overview" : "git";
+  const remote = section === "pull" || section === "push";
+  // 卡片快捷入口只打开对应的审核位置，不自动暂存、提交、拉取或推送。
+  const opened = openAsset(item, tab, section === "git");
+  const request = assetRequest;
+  if (remote) {
+    remoteChoice.value = section;
+    preparingRemote.value = true;
+  }
+  await opened;
+  if (request !== assetRequest) return;
+  preparingRemote.value = false;
+  if (selected.value?.path !== item.path || activeTab.value !== tab || error.value) return;
+  if (remote && remoteChoice.value === section) void autoFetchRemoteStatus(item.path);
+  const selector = section === "logs" ? ".runtime-console"
+    : section === "history" ? ".git-history"
+    : section === "commit" && stagedFiles.value.length ? ".commit-plan"
+    : section === "commit" || section === "changes" ? ".git-dashboard" : "";
+  await nextTick();
+  if (selector && request === assetRequest && activeTab.value === tab) {
+    assetDrawer.value?.querySelector(selector)?.scrollIntoView?.({ block: "start" });
+  }
+}
+watch(activeTab, tab => { if (tab !== "git") remoteChoice.value = null; });
+async function confirmCardRemote() {
+  const choice = remoteChoice.value;
+  const previous = gitStatus.value;
+  const path = selected.value?.path;
+  if (!choice || !path || previous?.repositoryPath !== path || cardRemoteBlocked.value) return;
+  const request = assetRequest;
+  loading.value = true;
+  try {
+    // 用户可能在审核期间从外部编辑器切换分支，重新读取后再沿用现有操作。
+    await loadGitStatus(path);
+    if (request !== assetRequest || remoteChoice.value !== choice) return;
+    const next = gitStatus.value;
+    if (!next || next.currentBranch !== previous.currentBranch || next.upstream !== previous.upstream
+      || next.remoteUrl !== previous.remoteUrl || next.ahead !== previous.ahead || next.behind !== previous.behind) {
+      error.value = "分支或远程状态已变化，请重新核对后再确认。";
+      return;
+    }
+  } catch (cause) {
+    if (request === assetRequest) error.value = String(cause);
+    return;
+  } finally { loading.value = false; }
+  if (cardRemoteBlocked.value) return;
+  remoteChoice.value = null;
+  if (choice === "pull") await pullRepository();
+  else await pushAfterCommit();
+}
 async function refreshSelected() {
   const path = selected.value?.path;
   if (!path) return;
@@ -561,9 +661,23 @@ async function scan() {
   catch (cause) { error.value = String(cause); } finally { loading.value = false; }
 }
 async function togglePin(item: RepositoryAsset) {
-  error.value = "";
-  try { await setRepositoryPinned(item.path, !item.isPinned); message.value = item.isPinned ? `已取消置顶 ${item.name}。` : `已置顶 ${item.name}。`; await refreshSelected(); }
-  catch (cause) { error.value = String(cause); }
+  if (pinSaving.value) return;
+  pinSaving.value = item.path;
+  const pinned = !item.isPinned;
+  error.value = ""; message.value = "";
+  try {
+    await setRepositoryPinned(item.path, pinned);
+    // 运行状态轮询可能已替换资产对象，按路径更新当前快照和打开的抽屉。
+    const current = assets.value.find(asset => asset.path === item.path);
+    if (current) current.isPinned = pinned;
+    if (selected.value?.path === item.path) selected.value.isPinned = pinned;
+    if (pinned) {
+      const index = pinnedAssets.value.findIndex(asset => asset.path === item.path);
+      if (index >= 0) cardPage.value = Math.floor(index / cardPageSize) + 1;
+    }
+    message.value = pinned ? `已置顶 ${item.name}。` : `已取消置顶 ${item.name}，仍保留在列表中。`;
+  } catch (cause) { error.value = String(cause); }
+  finally { pinSaving.value = ""; }
 }
 async function toggleHidden(item: RepositoryAsset, hidden: boolean) {
   error.value = "";
@@ -1142,8 +1256,57 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="view projects-view">
-    <header class="page-header project-page-header"><div><h1>项目资产</h1></div><div class="project-header-actions"><button class="button secondary" @click="showHiddenList = true">隐藏列表 {{ hiddenAssets.length }}</button><RouterLink class="button secondary link-button" to="/project-mapping">项目映射</RouterLink><button class="button secondary" @click="openScanConfiguration">扫描设置</button><button class="button primary" :disabled="loading" @click="scan">{{ loading ? "处理中…" : "↻ 重新扫描" }}</button></div></header>
+    <header class="page-header project-page-header" :class="{ 'card-header': cardLayout }">
+      <div class="project-title">
+        <h1>项目资产</h1>
+        <span v-if="cardLayout && assetLoadState === 'ready'"><b aria-hidden="true">★</b> 仅置顶 · {{ pinnedAssets.length }}</span>
+      </div>
+      <div class="project-header-actions">
+        <div v-if="cardLayout && cardPageCount > 1" class="card-pages">
+          <button class="icon-button" aria-label="上一页置顶项目" :disabled="cardPage === 1" @click="cardPage--">‹</button>
+          <span aria-live="polite">{{ cardPage }} / {{ cardPageCount }}</span>
+          <button class="icon-button" aria-label="下一页置顶项目" :disabled="cardPage === cardPageCount" @click="cardPage++">›</button>
+        </div>
+        <div class="project-layout" role="group" aria-label="项目展示方式">
+          <button class="button small" :aria-pressed="!cardLayout" @click="changeLayout(false)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h1m3 0h10M3 10h1m3 0h10M3 15h1m3 0h10"/></svg>列表
+          </button>
+          <button class="button small" :aria-pressed="cardLayout" @click="changeLayout(true)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h5v5H3zM12 3h5v5h-5zM3 12h5v5H3zM12 12h5v5h-5z"/></svg>卡片
+          </button>
+        </div>
+        <button v-if="cardLayout" class="button secondary manage-pins" @click="openPinManager">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 5h8m4 0h4M2 10h2m4 0h10M2 15h8m4 0h4"/><circle cx="12" cy="5" r="2"/><circle cx="6" cy="10" r="2"/><circle cx="12" cy="15" r="2"/></svg>管理
+        </button>
+        <template v-else>
+          <button class="button secondary" @click="showHiddenList = true">隐藏列表 {{ hiddenAssets.length }}</button>
+          <RouterLink class="button secondary link-button" to="/project-mapping">项目映射</RouterLink>
+          <button class="button secondary" @click="openScanConfiguration">扫描设置</button>
+          <button class="button primary" :disabled="loading" @click="scan">{{ loading ? "处理中…" : "↻ 重新扫描" }}</button>
+        </template>
+      </div>
+    </header>
     <OperationNotice v-if="!selected || activeTab !== 'git'" v-model:error="error" v-model:message="message" :retry="load" :busy="loading" />
+    <template v-if="cardLayout">
+      <div v-if="assetLoadState === 'pending'" class="empty-state" role="status">正在读取置顶项目…</div>
+      <div v-else-if="assetLoadState === 'failed'" class="empty-state">
+        <b>项目读取失败</b><button class="button secondary" :disabled="loading" @click="load">重新读取</button>
+      </div>
+      <section v-else class="pinned-grid" aria-label="置顶项目">
+        <ProjectAssetCard v-for="item in cardAssets" :key="item.path"
+          :asset="item" :description="projectDescription(item)" :runtime="runtimeMap.get(item.path)"
+          :status="projectRuntimeStatus(item)" :status-label="runtimeLabel(projectRuntimeStatus(item))"
+          :duration="runtimeDuration(runtimeMap.get(item.path)?.startedAt)" :now="nowTick"
+          :starting-path="startingPath" :opening-path="openingProjectPath" :pin-saving="!!pinSaving"
+          @open="openCardSection(item, $event)" @pin="togglePin(item)" @category="openCategoryEditor(item)"
+          @branch="openBranchPicker(item, $event)" @run="toggleProjectProcess(item)"
+          @url="openRuntimeUrl(projectRuntimeUrl(item))" @editor="openProjectInEditor(item)" />
+        <button v-if="cardAssets.length < cardPageSize" class="button pin-empty" @click="openPinManager">
+          <span aria-hidden="true">＋</span>{{ pinnedAssets.length ? "添加置顶项目" : "还没有置顶项目，点击添加" }}
+        </button>
+      </section>
+    </template>
+    <template v-else>
     <section class="asset-metrics"><article class="panel running"><small>工作台运行中</small><b>{{ runningProcesses.length }}</b></article><article class="panel warning"><small>需要处理</small><b>{{ attentionCount }}</b><span>修改、落后或运行异常</span></article><article class="panel"><small>有未提交修改</small><b>{{ dirtyCount }}</b></article><article class="panel failed"><small>健康检查失败</small><b>{{ failedCount }}</b><span>目录或 Git 读取失败</span></article></section>
     <section class="panel asset-workspace">
       <nav class="project-view-tabs"><button :class="{ active: viewMode === 'recent' }" @click="viewMode = 'recent'">最近使用</button><button :class="{ active: viewMode === 'active' }" @click="viewMode = 'active'">正在开发</button><button :class="{ active: viewMode === 'attention' }" @click="viewMode = 'attention'">需要处理</button><button :class="{ active: viewMode === 'stale' }" @click="viewMode = 'stale'">长期未维护</button></nav>
@@ -1153,7 +1316,7 @@ onBeforeUnmount(() => {
           <thead><tr><th class="pin-column">置顶</th><th>项目</th><th>用途与分类</th><th>当前分支</th><th>工作状态</th><th>运行状态与地址</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="item in filtered" :key="item.path" :class="{ pinned: item.isPinned }" @click="openAsset(item)">
-              <td><button class="pin-button" :class="{ active: item.isPinned }" :title="item.isPinned ? '取消置顶' : '置顶项目'" @click.stop="togglePin(item)">{{ item.isPinned ? "★" : "☆" }}</button></td>
+              <td><button class="pin-button" :disabled="!!pinSaving" :class="{ active: item.isPinned }" :title="item.isPinned ? '取消置顶' : '置顶项目'" @click.stop="togglePin(item)">{{ item.isPinned ? "★" : "☆" }}</button></td>
               <td><b>{{ item.name }}</b><small>{{ item.path }}</small></td>
               <td><button class="category-button" title="点击修改分类" @click.stop="openCategoryEditor(item)">{{ item.category }}</button><small>{{ projectDescription(item) }}</small></td>
               <td><button class="branch-picker-trigger" :title="`${item.defaultBranch || '无分支'} · 点击选择本地或远端分支，仅工作区干净时可切换`" :aria-label="`切换 ${item.name} 的分支`" aria-haspopup="dialog" @click.stop="openBranchPicker(item, $event)"><span>{{ item.defaultBranch || "无分支" }}</span><svg class="branch-picker-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button><small v-if="branchSyncSummary(item)" class="branch-sync" :class="{ behind: item.behindCount > 0 }">{{ branchSyncSummary(item) }}</small></td>
@@ -1170,6 +1333,33 @@ onBeforeUnmount(() => {
         <div v-if="!filtered.length" class="empty-state"><b>当前视图没有项目</b><p>可以切换快捷视图或调整筛选条件。</p></div>
       </div>
     </section>
+    </template>
+    <div v-if="showPinManager" class="activity-backdrop hidden-project-backdrop" @click.self="showPinManager = false" @keydown.esc="showPinManager = false">
+      <section class="hidden-project-dialog panel" role="dialog" aria-modal="true" aria-label="项目管理">
+        <header><div><h2>管理置顶</h2><p>已置顶 {{ pinnedAssets.length }} 个项目，每页显示 {{ cardPageSize }} 个</p></div>
+          <button class="icon-button" aria-label="关闭项目管理" @click="showPinManager = false">×</button>
+        </header>
+        <div class="pin-tools">
+          <button class="button secondary small" @click="showPinManager = false; showHiddenList = true">隐藏列表 {{ hiddenAssets.length }}</button>
+          <RouterLink class="button secondary small link-button" to="/project-mapping">项目映射</RouterLink>
+          <button class="button secondary small" @click="showPinManager = false; openScanConfiguration()">扫描设置</button>
+          <button class="button secondary small" :disabled="loading" @click="showPinManager = false; scan()">↻ 重新扫描</button>
+          <input v-model="pinSearch" type="search" aria-label="筛选可置顶项目" placeholder="搜索名称、路径或分类">
+          <span v-if="error" role="alert">{{ publicError(error) }}</span>
+        </div>
+        <div class="hidden-project-list pin-options">
+          <article v-for="item in pinOptions" :key="item.path">
+            <div><b>{{ item.name }}</b><small :title="item.path">{{ item.path }}</small></div>
+            <button class="button secondary small" :aria-pressed="item.isPinned" :disabled="!!pinSaving" @click="togglePin(item)">
+              {{ item.isPinned ? "★ 取消置顶" : "☆ 置顶" }}
+            </button>
+          </article>
+          <div v-if="assetLoadState === 'pending'" role="status">正在读取项目…</div>
+          <div v-else-if="assetLoadState === 'failed'"><button class="button secondary" @click="load">重新读取项目</button></div>
+          <div v-else-if="!pinOptions.length" class="empty-state">{{ pinSearch ? "没有匹配的项目" : "没有可置顶项目，可重新扫描或恢复隐藏项目。" }}</div>
+        </div>
+      </section>
+    </div>
     <div v-if="branchProject" class="activity-backdrop branch-picker-backdrop" @click.self="closeBranchPicker" @keydown.esc.stop.prevent="closeBranchPicker">
       <section ref="branchDialog" class="panel branch-picker-dialog" role="dialog" aria-modal="true" aria-labelledby="branch-picker-title" tabindex="-1">
         <header><div><h2 id="branch-picker-title">切换分支</h2><p>{{ branchProject.name }}</p></div><button class="icon-button" aria-label="关闭分支选择" :disabled="branchSwitching" @click="closeBranchPicker">×</button></header>
@@ -1210,8 +1400,8 @@ onBeforeUnmount(() => {
       </div>
       <footer><button class="button secondary" :disabled="resolvingConflict" @click="closePullConflict">暂不处理</button></footer>
     </section></div>
-    <div v-if="selected" class="activity-backdrop" @click.self="closeAsset"><aside class="asset-drawer panel">
-      <header><div class="drawer-project-title"><h2>{{ selected.name }}</h2><p>{{ selected.path }}</p></div><div class="drawer-header-actions"><button class="drawer-action-button primary" :class="{ stop: isProjectRunning(selected.path) }" :disabled="Boolean(startingPath)" @click="toggleProjectProcess(selected)">{{ startingPath === selected.path ? (isProjectRunning(selected.path) ? "停止中…" : "启动中…") : (isProjectRunning(selected.path) ? "■ 停止" : "▶ 运行") }}</button><button class="drawer-action-button" @click="router.push({path:'/api-docs',query:{projectPath:selected!.path}})">接口文档</button><button class="drawer-action-button" @click="activeTab = 'overview'; editing = true">编辑</button><button class="drawer-action-button" :class="{ active: selected.isPinned }" @click="togglePin(selected)">{{ selected.isPinned ? "★ 已置顶" : "☆ 置顶" }}</button><button class="drawer-action-button" @click="toggleHidden(selected, true)">隐藏</button><button class="drawer-action-button close" title="关闭" @click="closeAsset">×</button></div></header>
+    <div v-if="selected" class="activity-backdrop" @click.self="closeAsset"><aside ref="assetDrawer" class="asset-drawer panel">
+      <header><div class="drawer-project-title"><h2>{{ selected.name }}</h2><p>{{ selected.path }}</p></div><div class="drawer-header-actions"><button class="drawer-action-button primary" :class="{ stop: isProjectRunning(selected.path) }" :disabled="Boolean(startingPath)" @click="toggleProjectProcess(selected)">{{ startingPath === selected.path ? (isProjectRunning(selected.path) ? "停止中…" : "启动中…") : (isProjectRunning(selected.path) ? "■ 停止" : "▶ 运行") }}</button><button class="drawer-action-button" @click="router.push({path:'/api-docs',query:{projectPath:selected!.path}})">接口文档</button><button class="drawer-action-button" @click="activeTab = 'overview'; editing = true">编辑</button><button class="drawer-action-button" :class="{ active: selected.isPinned }" :disabled="!!pinSaving" @click="togglePin(selected)">{{ selected.isPinned ? "★ 已置顶" : "☆ 置顶" }}</button><button class="drawer-action-button" @click="toggleHidden(selected, true)">隐藏</button><button class="drawer-action-button close" title="关闭" @click="closeAsset">×</button></div></header>
       <div class="asset-status-strip"><span class="runtime-pill" :class="runtimeClass(selectedRuntime?.status)">{{ runtimeLabel(selectedRuntime?.status) }}</span><span class="health-pill" :class="healthClass(selected.healthLevel)">健康：{{ selected.healthLevel }}</span><span>分支 {{ gitStatus?.currentBranch || selected.defaultBranch || "无分支" }}</span><span>{{ gitStatus?.changedFiles.length ?? selected.changedFileCount }} 个文件有修改</span><span v-if="gitStatus?.behind ?? selected.behindCount">落后 {{ gitStatus?.behind ?? selected.behindCount }}</span></div>
       <nav class="asset-tabs"><button :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'">项目概览</button><button :class="{ active: activeTab === 'relations' }" @click="activeTab = 'relations'">关联中心 {{ details.associations.length }}</button><button :class="{ active: activeTab === 'git' }" @click="openGitOperations">{{ autoFetchingRemote ? "Git · 刷新中…" : "Git 操作" }}</button></nav>
       <div v-if="error || message" class="drawer-git-feedback" :class="{ error: Boolean(error) }" role="status"><b>{{ error ? (activeTab === 'git' ? "Git 操作失败" : "操作失败") : "操作完成" }}</b><span>{{ publicError(error || message) }}</span><div><button v-if="error && activeTab==='git'" class="text-button" @click="retryGitStatus(selected.path)">重试读取</button><button v-if="error" class="text-button" @click="copyGitError">{{ copiedError || '复制原因' }}</button><button class="text-button" @click="error = ''; message = ''">关闭</button></div></div>
@@ -1260,7 +1450,18 @@ onBeforeUnmount(() => {
         <section v-if="gitStatus" class="git-dashboard">
           <header><div><h3>仓库状态</h3><p>{{ gitStatus.remoteUrl || "未配置 origin 远程仓库" }}</p></div><button class="button secondary small" :disabled="loading" @click="retryGitStatus(selected.path)">刷新状态</button></header>
           <div class="git-metrics"><article><small>当前分支</small><b>{{ gitStatus.currentBranch }}</b></article><article><small>上游分支</small><b>{{ gitStatus.upstream || "未关联" }}</b></article><article><small>领先 / 落后</small><b>{{ gitStatus.ahead }} / {{ gitStatus.behind }}</b></article><article><small>工作区</small><b>{{ gitStatus.changedFiles.length }} 个文件</b></article></div>
-          <div class="git-remote-actions">
+          <div v-if="remoteChoice" class="remote-choice" role="status">
+            <span><b>{{ remoteChoice === "pull" ? "拉取代码" : "推送提交" }} · {{ gitStatus.currentBranch }}</b><br>
+              {{ !gitStatus.remoteUrl ? "此项目未配置远程仓库" : preparingRemote || autoFetchingRemote ? "正在更新远程状态…" :
+                remoteChoice === "pull" ? (gitStatus.hasUncommittedChanges || gitStatus.mergeInProgress ? "请先处理工作区修改或未完成的合并" :
+                  gitStatus.upstream ? `从 ${gitStatus.upstream} 拉取，当前落后 ${gitStatus.behind} 个提交` : "当前分支尚未关联上游") :
+                !canPush ? "当前没有待推送提交" : gitStatus.upstream ? `领先 ${gitStatus.upstream} 共 ${gitStatus.ahead} 个提交，按仓库配置推送` : "首次推送并建立上游分支" }}
+            </span>
+            <button class="button small secondary" @click="remoteChoice = null">取消</button>
+            <button class="button small primary" :disabled="cardRemoteBlocked"
+              @click="confirmCardRemote">{{ remoteChoice === "pull" ? "确认拉取" : "确认推送" }}</button>
+          </div>
+          <div v-else class="git-remote-actions">
             <button class="button secondary" :disabled="loading || !!smartReview || smartCommitRunning || !selectedStageableFiles.length" :title="selectedStageableFiles.length ? `将 ${selectedStageableFiles.length} 个文件加入暂存区` : '请先选择含未暂存修改的文件'" @click="stageSelectedFiles">添加选中文件<span v-if="selectedStageableFiles.length">（{{ selectedStageableFiles.length }}）</span></button>
             <button class="button secondary" :disabled="loading || autoFetchingRemote || !gitStatus.remoteUrl" @click="runGitAction('更新远程', () => fetchGitRepository(selected!.path))">{{ autoFetchingRemote ? "更新中…" : "更新远程" }}</button>
             <button class="button danger-button" :disabled="loading || !!smartReview || smartCommitRunning || !selectedStageFiles.length || gitStatus.mergeInProgress" :title="gitStatus.mergeInProgress ? '合并期间不能放弃文件修改' : selectedStageFiles.length ? `放弃 ${selectedStageFiles.length} 个文件的全部本地修改` : '请先选择要还原的文件'" @click="discardConfirmationOpen = true">还原（放弃更改）</button>
@@ -1397,4 +1598,32 @@ onBeforeUnmount(() => {
 .branch-option{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);color:var(--text);text-align:left}
 .branch-option>span{overflow-wrap:anywhere;min-width:0}.branch-option>small{flex-shrink:0;color:var(--muted)}.branch-option.current{color:var(--primary);background:var(--primary-soft)}.branch-option:not(:disabled):hover{border-color:var(--primary);color:var(--primary)}.branch-option:disabled:not(.current){opacity:.5;cursor:not-allowed}
 .branch-picker-dialog>footer{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px 18px}
+.project-title,.project-layout,.card-pages,.pin-tools,.remote-choice { display:flex; align-items:center; gap:10px; }
+.project-title h1 { margin:0; }
+.project-title span,.card-pages { color:var(--muted); font-size:12px; }
+.project-title b,.pin-options [aria-pressed=true] { color:var(--warning); }
+.project-header-actions { flex-wrap:wrap; }
+.project-header-actions svg { fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+.project-layout { border:1px solid var(--line); background:var(--surface); border-radius:var(--control-radius); padding:2px; gap:2px; }
+.project-layout .button { border:0; color:var(--muted); font-size:12px; }
+.project-layout .button:hover,.project-layout [aria-pressed=true] { color:var(--primary); background:var(--primary-soft); }
+.card-pages { font-variant-numeric:tabular-nums; gap:4px; }
+.card-pages .icon-button { background:transparent; border:0; font-size:22px; }
+.card-pages .icon-button:disabled { opacity:.35; }
+.card-pages .icon-button:enabled:hover,.pin-empty:hover { color:var(--primary); background:var(--primary-soft); }
+.project-page-header.card-header { min-height:0; height:auto; margin:0 0 16px; align-items:center; }
+.pinned-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.pin-empty { height:auto; min-height:200px; flex-direction:column; background:transparent; color:var(--muted); border:1px dashed var(--line); border-radius:12px; }
+.pin-empty span { font-size:26px; }
+.pin-tools { flex-wrap:wrap; padding:14px 18px 0; }
+.pin-tools input { width:100%; height:36px; background:var(--surface-2); border:1px solid var(--line); border-radius:8px; padding:0 12px; }
+.pin-tools [role=alert] { color:var(--danger); overflow-wrap:anywhere; }
+.pin-options b { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.remote-choice { background:var(--primary-soft); padding:10px 12px; border-radius:8px; margin-top:12px; }
+.remote-choice span { flex:1; min-width:0; overflow-wrap:anywhere; }
+.card-header ~ .activity-backdrop .asset-drawer section { scroll-margin-top:100px; }
+@media (max-height:800px) {
+  .pinned-grid { gap:12px; }
+  .project-page-header.card-header { margin-bottom:10px; }
+}
 </style>

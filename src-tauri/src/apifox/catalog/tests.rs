@@ -518,6 +518,151 @@ fn keeps_same_method_path_across_pages_modules_and_recovers_failed_ids() {
 }
 
 #[test]
+fn alternate_export_needs_identity_for_ambiguous_definitions_even_on_single_retry() {
+    let (_dir, db, source) = setup();
+    let both = page(json!([entry(11, "查询"), entry(12, "查询")]));
+    run(
+        &db,
+        &source,
+        Selection::default(),
+        vec![
+            ("modules", modules()),
+            ("http-apis", both.clone()),
+            ("11", api("查询", "clientNumber")),
+            ("12", api("查询", "orderNumber")),
+        ],
+    )
+    .unwrap();
+    let original = search(&db, "clientNumber").pop().unwrap();
+    let one = Selection {
+        ids: vec!["11".into()],
+        ..Default::default()
+    };
+    let retry = |response: Value| {
+        run(
+            &db,
+            &source,
+            one.clone(),
+            vec![
+                ("modules", modules()),
+                ("http-apis", both.clone()),
+                ("11", json!(403)),
+                ("alternate/11", response),
+            ],
+        )
+        .unwrap()
+    };
+    let failed = retry(api("查询", "orderNumber"));
+    assert_eq!(failed.status, "stale");
+    assert!(status(&db).failed[0].reason.contains("缺少原始 ID"));
+    assert_eq!(search(&db, "clientNumber")[0].id, original.id);
+    assert_eq!(search(&db, "orderNumber").len(), 1);
+
+    let mut changed = api("按区域查询", "regionCode");
+    changed["data"]["paths"]["/get"]["post"]["x-apifox-id"] = json!("11");
+    changed["data"]["paths"]["/get"]["post"]["x-apifox-api-id"] = json!(12);
+    assert_eq!(retry(changed.clone()).status, "stale");
+    assert!(search(&db, "regionCode").is_empty());
+    changed["data"]["paths"]["/get"]["post"]["x-apifox-api-id"] = json!(11);
+    let updated = retry(changed);
+    assert_eq!(
+        (updated.status.as_str(), updated.updated, updated.total),
+        ("ready", 1, 2)
+    );
+    assert_eq!(search(&db, "regionCode 按区域查询")[0].id, original.id);
+    assert!(search(&db, "clientNumber").is_empty());
+    assert_eq!(search(&db, "orderNumber")[0].remote_id, "12");
+}
+
+#[test]
+fn retry_does_not_exceed_the_explicit_or_implicit_page_limit() {
+    let (_dir, db, source) = setup();
+    let rows = (100..634).map(|id| entry(id, "样例")).collect::<Vec<_>>();
+    for explicit in [true, false] {
+        let mut requests = vec![("modules", modules())];
+        if explicit {
+            requests.push(("http-apis?page=1&perPage=1000 ", json!(422)));
+        }
+        let first = if explicit {
+            "http-apis?page=1&perPage=200 "
+        } else {
+            "http-apis?page=1&perPage=1000 "
+        };
+        let mut meta = json!({"total":534,"page":1,"nextPage":2});
+        if !explicit {
+            meta["perPage"] = json!("200");
+        }
+        requests.push((first, json!({"data":&rows[..200],"meta":meta})));
+        requests.push((
+            "http-apis?page=2",
+            json!({"data":&rows[199..399],"meta":{"total":534,"page":2,"nextPage":3}}),
+        ));
+        for (i, chunk) in rows.chunks(100).enumerate() {
+            requests.push((
+                if i == 0 {
+                    "http-apis?page=1&perPage=100 "
+                } else {
+                    "http-apis?page="
+                },
+                json!({"data":chunk,"meta":{"total":534,"page":i+1,"totalPages":6,"perPage":100}}),
+            ));
+        }
+        requests.push(("100", api("样例", "selectedKey")));
+        let result = run(
+            &db,
+            &source,
+            Selection {
+                ids: vec!["100".into()],
+                ..Default::default()
+            },
+            requests,
+        )
+        .unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(status(&db).received, 1);
+        assert_eq!(status(&db).duplicates, 533);
+        assert_eq!(search(&db, "selectedKey")[0].remote_id, "100");
+    }
+}
+
+#[test]
+fn absolute_url_keeps_openapi_parameters_and_literal_escapes() {
+    let (_dir, db, source) = setup();
+    let mut row = entry(11, "按编号查询");
+    row["path"] = json!("https://example.invalid/teams/{teamId}/items/{id}?format=short#example");
+    let mut doc = api("按编号查询", "teamId");
+    let paths = doc["data"]["paths"].as_object_mut().unwrap();
+    let op = paths.remove("/get").unwrap();
+    paths.insert("/teams/{teamId}/items/{id}".into(), op);
+    let result = run(
+        &db,
+        &source,
+        Selection::default(),
+        vec![
+            ("modules", modules()),
+            ("http-apis", page(json!([row]))),
+            ("11", doc),
+        ],
+    )
+    .unwrap();
+    assert_eq!(result.status, "ready");
+    assert_eq!(search(&db, "teamId")[0].path, "/teams/{teamId}/items/{id}");
+    assert_eq!(
+        catalog_path(&json!({"path":"https://example.invalid/a%2Fb/%7Bliteral%7D/{id}"})),
+        "/a%2Fb/%7Bliteral%7D/{id}"
+    );
+    assert_eq!(
+        catalog_path(&json!({"path":"https://example.invalid?to=/wrong"})),
+        "/"
+    );
+    assert_eq!(
+        catalog_path(&json!({"path":"https://example.invalid/items/a b?key={key}"})),
+        "/items/a%20b"
+    );
+    assert_eq!(catalog_path(&json!({"path":"/local/{id}"})), "/local/{id}");
+}
+
+#[test]
 fn overlapping_pages_restart_once_and_only_export_the_complete_new_inventory() {
     let (_dir, db, source) = setup();
     let one = entry(11, "同名查询");

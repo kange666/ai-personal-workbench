@@ -8,6 +8,7 @@ mod tests;
 
 const CATALOG_VERSION: &str = "2026-05-28";
 const PAGE_SIZE: u64 = 1000;
+const LIMITED_PAGE_SIZE: u64 = 200;
 const MAX_RETRY_PAGE_SIZE: u64 = 5000;
 const BATCH: usize = 80;
 
@@ -39,15 +40,32 @@ struct Catalog {
 fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
-// 清单可以填完整网址，OpenAPI 的 paths 只保留路径。仅解析地址，不访问其中的主机。
+
+// 清单可以填完整网址。保留路径模板的原文，避免 Url::path 将 {id} 编成 %7Bid%7D。
+// 只取路径，不访问主机，也不解码原本就存在的 %2F 等转义。
 fn catalog_path(item: &Value) -> String {
     let path = text(item.get("path"));
     if let Ok(url) = Url::parse(&path) {
         if matches!(url.scheme(), "http" | "https") && url.has_host() {
+            if let Some((_, tail)) = path.split_once("://") {
+                let raw = tail.split(['?', '#']).next().unwrap_or_default();
+                if let Some((_, route)) = raw.split_once('/') {
+                    if route.contains('{') && route.contains('}') {
+                        return format!("/{route}");
+                    }
+                }
+            }
             return url.path().to_owned();
         }
     }
     path
+}
+
+fn operation_path(path: &str) -> &str {
+    path.split('?')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/')
 }
 
 fn read_limited(mut response: reqwest::blocking::Response) -> Result<Value, String> {
@@ -147,6 +165,7 @@ impl<'a> Remote<'a> {
         let mut total = None;
         let mut folders = HashMap::new();
         let mut page_size = PAGE_SIZE;
+        let mut page_limit = MAX_RETRY_PAGE_SIZE;
         let mut restarted = false;
         'pages: loop {
             if !pages.insert(page) || pages.len() > 5000 {
@@ -157,13 +176,13 @@ impl<'a> Remote<'a> {
                     // 兼容仍限制单页数量的服务端。
                     Err(reason)
                         if page == 1
-                            && !restarted
-                            && page_size == PAGE_SIZE
+                            && page_size > LIMITED_PAGE_SIZE
                             && ["HTTP 400", "HTTP 413", "HTTP 422", "32 MB"]
                                 .iter()
                                 .any(|kind| reason.contains(kind)) =>
                     {
-                        page_size = 200;
+                        page_size = LIMITED_PAGE_SIZE;
+                        page_limit = page_limit.min(page_size);
                         pages.clear();
                         continue;
                     }
@@ -179,6 +198,10 @@ impl<'a> Remote<'a> {
                 .unwrap_or(&Value::Null);
             if number(&meta["page"]).is_some_and(|current| current != page) {
                 return Err("返回页码与请求不符，已保留旧接口。".into());
+            }
+            // 服务端也可能不报错，直接按较小的每页数量返回。
+            if let Some(actual) = number(&meta["perPage"]).filter(|&n| n > 0 && n < page_size) {
+                page_limit = page_limit.min(actual);
             }
             if let Some(n) = number(&meta["total"]) {
                 if total.is_some_and(|expected| n != expected) {
@@ -213,8 +236,8 @@ impl<'a> Remote<'a> {
                 if !seen.insert((module.clone(), id)) {
                     // 跨页顺序可能不稳定。丢弃本轮结果，换一个分页大小从头核对一次，不能直接跳过重复项。
                     if let Some(expected) = total.filter(|&n| !restarted && n > 0) {
-                        let size = expected.min(MAX_RETRY_PAGE_SIZE);
-                        page_size = if size == page_size {
+                        let size = expected.min(page_limit);
+                        page_size = if size == page_size.min(page_limit) {
                             (size / 2).max(1)
                         } else {
                             size
@@ -341,9 +364,9 @@ impl<'a> Remote<'a> {
         payload["scope"] = json!({"type":"SELECTED_ENDPOINTS","selectedEndpointIds":batch.iter().map(|row|row.id).collect::<Vec<_>>()});
         // /api/v1 的部分部署会忽略 selectedEndpointIds，整模块导出会合并同路径接口。
         // 优先使用支持按 ID 筛选的导出入口。仅在该入口不可用时尝试另一入口。
-        let response =
+        let (response, alternate) =
             match fetch_openapi(&self.client, self.host, self.project, self.token, &payload) {
-                Ok((doc, _)) => doc,
+                Ok((doc, _)) => (doc, false),
                 Err(message)
                     if ["HTTP 403", "HTTP 404", "HTTP 405"]
                         .iter()
@@ -352,7 +375,7 @@ impl<'a> Remote<'a> {
                     if let Some(body) = payload.as_object_mut() {
                         body.remove("exportFormat");
                     }
-                    self.request("export-openapi", Some(&payload))?
+                    (self.request("export-openapi", Some(&payload))?, true)
                 }
                 Err(message) => return Err(message),
             };
@@ -375,32 +398,46 @@ impl<'a> Remote<'a> {
                     (batch.len() == 1
                         && parsed.len() == 1
                         && parsed[0].method == row.method
-                        && parsed[0].path.trim_end_matches('/')
-                            == row
-                                .path
-                                .split('?')
-                                .next()
-                                .unwrap_or_default()
-                                .trim_end_matches('/'))
+                        && parsed[0].path.trim_end_matches('/') == operation_path(&row.path))
                     .then_some(0)
                 })
                 .ok_or_else(|| format!("导出缺少接口 {}。", row.id))?;
             let mut item = parsed.swap_remove(index);
             let original = &raw["paths"][&item.path][item.method.to_ascii_lowercase()];
-            if ["x-apifox-id", "x-apifox-api-id"]
-                .iter()
-                .filter_map(|key| number(&original[*key]))
-                .any(|id| id != row.id)
-            {
-                return Err(format!("接口 {} 与清单 ID 不一致，已保留旧定义。", row.id));
+            let mut verified = false;
+            for key in ["x-apifox-id", "x-apifox-api-id"] {
+                if let Some(id) = number(&original[key]) {
+                    if id != row.id {
+                        return Err(format!("接口 {} 与清单 ID 不一致，已保留旧定义。", row.id));
+                    }
+                    verified = true;
+                }
             }
-            if !row.title.is_empty()
-                && !text(original.get("summary")).is_empty()
-                && item.title != row.title
+            let has_summary = !text(original.get("summary")).is_empty();
+            // 备用入口可能忽略所选 ID。即使只重试一条，也必须对照整个模块排除歧义。
+            if alternate
+                && !verified
+                && catalog.entries.iter().any(|other| {
+                    other.id != row.id
+                        && other.module == row.module
+                        && other.method == row.method
+                        && operation_path(&other.path) == operation_path(&row.path)
+                        && (!has_summary
+                            || row.title.is_empty()
+                            || other.title.is_empty()
+                            || other.title == row.title)
+                })
             {
+                return Err(format!(
+                    "备用导出缺少原始 ID，无法区分接口 {} 的同路径定义，已保留本地缓存。",
+                    row.id
+                ));
+            }
+            // 编号已核实时，以 Apifox 刚导出的定义为准。没有标题时才使用清单名称。
+            if !verified && has_summary && !row.title.is_empty() && item.title != row.title {
                 return Err(format!("接口 {} 与清单标题不一致，请重新同步。", row.id));
             }
-            if !row.title.is_empty() {
+            if !has_summary && !row.title.is_empty() {
                 item.title.clone_from(&row.title)
             }
             item.remote_id = row.id.to_string();
@@ -1091,6 +1128,7 @@ fn sync_with(
                             || reason.contains("缺少接口")
                             || reason.contains("标题不一致")
                             || reason.contains("ID 不一致")
+                            || reason.contains("备用导出缺少原始 ID")
                             || ["HTTP 413", "HTTP 422", "HTTP 400"]
                                 .iter()
                                 .any(|kind| reason.contains(kind));

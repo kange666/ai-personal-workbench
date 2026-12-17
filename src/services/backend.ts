@@ -472,6 +472,8 @@ export interface RepositoryAsset {
   healthLevel: string;
   healthSummary: string;
   commitCount: number;
+  lastCommitSubject: string;
+  lastCommitAt: string;
   conversationCount: number;
   lastActivityAt: string;
   runtimeStatus: "" | "starting" | "running" | "failed" | "stopped";

@@ -146,6 +146,8 @@ pub struct RepositoryAsset {
     pub health_level: String,
     pub health_summary: String,
     pub commit_count: i64,
+    pub last_commit_subject: String,
+    pub last_commit_at: String,
     pub conversation_count: i64,
     pub last_activity_at: String,
     pub runtime_status: String,
@@ -2451,13 +2453,14 @@ pub async fn list_repository_assets(
 fn repository_assets_for_state(state: &DatabaseState) -> Result<Vec<RepositoryAsset>, String> {
     let connection = state.connect()?;
     let identities = project_identity::ProjectIdentityMap::load(&connection)?;
+    // 最近提交与详情使用相同的仓库路径和排序，不把最近对话时间当成提交时间。
     let mut statement = connection
         .prepare(
             "SELECT a.path,a.name,a.is_pinned,a.is_hidden,a.category,a.purpose,a.technology_stack,a.main_modules,
                     a.install_command,a.start_command,a.test_command,a.build_command,a.command_source,
                     a.remote_url,a.default_branch,a.has_uncommitted_changes,a.changed_file_count,a.ahead_count,a.behind_count,a.inference_status,
                     a.manually_confirmed,a.last_scanned_at,
-                    COALESCE(NULLIF((SELECT MAX(c.committed_at) FROM git_commits c WHERE c.repository_path=a.path),''),a.updated_at) AS activity_updated_at,
+                    COALESCE(NULLIF(latest.committed_at,''),a.updated_at) AS activity_updated_at,
                     CASE COALESCE((SELECT h.health_level FROM repository_health_snapshots h WHERE h.repository_path=a.path ORDER BY h.verified_at DESC LIMIT 1),'未验证') WHEN '警告' THEN '健康' ELSE COALESCE((SELECT h.health_level FROM repository_health_snapshots h WHERE h.repository_path=a.path ORDER BY h.verified_at DESC LIMIT 1),'未验证') END,
                     CASE COALESCE((SELECT h.health_level FROM repository_health_snapshots h WHERE h.repository_path=a.path ORDER BY h.verified_at DESC LIMIT 1),'未验证') WHEN '警告' THEN '目录与 Git 仓库可正常读取' ELSE COALESCE((SELECT h.summary FROM repository_health_snapshots h WHERE h.repository_path=a.path ORDER BY h.verified_at DESC LIMIT 1),'尚未执行健康检查') END,
                     (SELECT COUNT(*) FROM git_commits c WHERE c.repository_path=a.path),
@@ -2468,8 +2471,13 @@ fn repository_assets_for_state(state: &DatabaseState) -> Result<Vec<RepositoryAs
                     COALESCE((SELECT r.started_at FROM repository_runtime_runs r WHERE r.repository_path=a.path ORDER BY r.started_at DESC LIMIT 1),''),
                     COALESCE((SELECT r.log_path FROM repository_runtime_runs r WHERE r.repository_path=a.path ORDER BY r.started_at DESC LIMIT 1),''),
                     COALESCE((SELECT r.log_excerpt FROM repository_runtime_runs r WHERE r.repository_path=a.path ORDER BY r.started_at DESC LIMIT 1),''),
-                    ''
-             FROM repository_assets a ORDER BY a.is_pinned DESC,datetime(activity_updated_at) DESC,a.name COLLATE NOCASE",
+                    '',COALESCE(latest.subject,''),COALESCE(latest.committed_at,'')
+             FROM repository_assets a
+             LEFT JOIN git_commits latest ON latest.rowid=(
+                 SELECT c.rowid FROM git_commits c WHERE c.repository_path=a.path
+                 ORDER BY c.committed_at DESC,c.commit_hash LIMIT 1
+             )
+             ORDER BY a.is_pinned DESC,datetime(activity_updated_at) DESC,a.name COLLATE NOCASE,a.path",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
@@ -2515,6 +2523,8 @@ fn repository_assets_for_state(state: &DatabaseState) -> Result<Vec<RepositoryAs
                 health_level,
                 health_summary: row.get(24)?,
                 commit_count: row.get(25)?,
+                last_commit_subject: row.get(34)?,
+                last_commit_at: row.get(35)?,
                 conversation_count: row.get(26)?,
                 last_activity_at,
                 runtime_status,
@@ -6758,6 +6768,33 @@ mod tests {
         let error = super::bounded_command_output(command, Duration::from_millis(200)).unwrap_err();
         assert!(error.contains("已停止本次命令"));
         assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn asset_latest_commit_matches_history_without_mixing_activity_or_same_named_repos() {
+        let directory =
+            std::env::temp_dir().join(format!("workbench-latest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let state = DatabaseState::new(directory.join("workbench.sqlite3")).unwrap();
+        state.connect().unwrap().execute_batch(
+            "INSERT INTO repository_assets(path,name,remote_url,default_branch,last_scanned_at,updated_at)
+             VALUES('F:/one/app','app','','main','now','now'),('F:/two/app','app','','main','now','now');
+             INSERT INTO git_repositories(path,name,last_scanned_at) VALUES('F:/one/app','app','now');
+             INSERT INTO git_commits(repository_path,commit_hash,committed_at,subject)
+             VALUES('F:/one/app','aaa','2026-09-01','旧提交'),('F:/one/app','ccc','2026-09-02','同一时间'),
+                   ('F:/one/app','bbb','2026-09-02','最新提交');
+             INSERT INTO conversations(id,source_file,title,cwd,updated_at,imported_at)
+             VALUES('one','one.jsonl','任务','F:/one/app','2026-09-03','now');"
+        ).unwrap();
+        let assets = super::repository_assets_for_state(&state).unwrap();
+        assert_eq!(assets.len(), 2);
+        let first = assets.iter().find(|a| a.path == "F:/one/app").unwrap();
+        assert_eq!(first.last_commit_subject, "最新提交");
+        assert_eq!(first.last_commit_at, "2026-09-02");
+        assert_eq!(first.last_activity_at, "2026-09-03");
+        let second = assets.iter().find(|a| a.path == "F:/two/app").unwrap();
+        assert!(second.last_commit_subject.is_empty() && second.last_commit_at.is_empty());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
