@@ -121,7 +121,11 @@ describe("ApiDocsView", () => {
       {...mocks.detailResult("ep-2"),tags:["内部/用户"],moduleId:"2",documentHash:"h2"}
     ]);
     const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
+    expect(view.get('[aria-label="筛选接口"]').findAll("select")).toHaveLength(3);
+    expect(view.get(".api-cross-search").attributes("aria-pressed")).toBe("false");
     await view.get('[aria-label="接口模块"]').setValue("2");
+    expect(view.get('[aria-label="接口模块"]').attributes("title")).toBe("内部");
+    expect(view.get('.api-meta [role="status"]').text()).toBe("1 个接口");
     expect(view.findAll(".api-tree-endpoint")).toHaveLength(1);
     expect(view.get(".api-tree-endpoint").text()).toContain("删除用户");
     await view.get(".api-project-switch-trigger").trigger("click");
@@ -152,6 +156,8 @@ describe("ApiDocsView", () => {
     const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
     vi.mocked(listApiEndpoints).mockResolvedValueOnce([{...mocks.detailResult("ep-3"),documentHash:"h",fieldMatch:"响应 200.orderNo 订单号",remoteId:"35"}]);
     await view.get(".api-options button").trigger("click");
+    expect(view.get(".api-cross-search").attributes("aria-pressed")).toBe("true");
+    expect(view.get(".api-cross-search").text()).toBe("跨项目搜索");
     await view.get('input[type="search"]').setValue("订单 orderNo");
     await vi.waitFor(()=>expect(view.get(".api-tree-endpoint").text()).toContain("订单号"));
     expect(listApiEndpoints).toHaveBeenLastCalledWith("",expect.objectContaining({query:"订单 orderNo"}));
@@ -232,6 +238,30 @@ describe("ApiDocsView", () => {
     await view.get(".api-source-actions button").trigger("click");await flushPromises();
     expect(view.get(".scan-message.error").text()).toContain("无项目权限");
     expect(view.get(".api-detail-panel h2").text()).toBe("查询用户");
+    vi.mocked(syncApiSource).mockResolvedValueOnce({
+      sourceId:"source-1",projectName:"客户接口",status:"ready",added:0,updated:1,removed:0,total:2,error:""
+    });
+    await view.findAll(".scan-message button").find(button=>button.text()==="重试同步")!.trigger("click");
+    await flushPromises();
+    expect(syncApiSource).toHaveBeenCalledTimes(2);
+    expect(syncApiSource).toHaveBeenLastCalledWith("source-1",undefined);
+    expect(view.find(".scan-message.error").exists()).toBe(false);
+    expect(view.get(".scan-message").text()).toContain("同步成功");
+    view.unmount();
+  });
+
+  it("从项目按钮重新同步成功后清除上一次分页失败的提示",async()=>{
+    const router=createRouter({history:createMemoryHistory(),routes:[{path:"/api-docs",component:ApiDocsView}]});
+    await router.push("/api-docs");await router.isReady();
+    const view=mount(RouterView,{global:{plugins:[router]}});await flushPromises();
+    vi.mocked(syncApiSource).mockRejectedValueOnce("分页重复").mockResolvedValueOnce({
+      sourceId:"source-1",projectName:"客户接口",status:"ready",added:1,updated:0,removed:0,total:3,error:""
+    });
+    await view.get(".api-source-actions button").trigger("click");await flushPromises();
+    expect(view.get(".scan-message.error").text()).toContain("分页重复");
+    await view.get(".api-source-actions button").trigger("click");await flushPromises();
+    expect(view.find(".scan-message.error").exists()).toBe(false);
+    expect(view.get(".scan-message").text()).toContain("同步成功");
     view.unmount();
   });
 

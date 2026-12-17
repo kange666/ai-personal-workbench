@@ -84,6 +84,8 @@ fn run(
                     size = length.trim().parse().unwrap();
                 }
             }
+            let alternate = expected.starts_with("alternate/");
+            let expected = expected.strip_prefix("alternate/").unwrap_or(expected);
             let (module, target) = expected.split_once(':').unwrap_or(("", expected));
             if target.split(',').all(|i| i.parse::<u64>().is_ok()) {
                 let ids = target
@@ -91,7 +93,12 @@ fn run(
                     .map(|i| i.parse::<u64>().unwrap())
                     .collect::<Vec<_>>();
                 let id = ids[0];
-                assert!(request.starts_with("POST ") && request.contains("/123/export-openapi"));
+                let route = if alternate {
+                    "POST /api/v1/projects/123/export-openapi "
+                } else {
+                    "POST /v1/projects/123/export-openapi?locale=zh-CN "
+                };
+                assert!(request.starts_with(route), "{request}");
                 let mut body = vec![0; size];
                 reader.read_exact(&mut body).unwrap();
                 let payload: Value = serde_json::from_slice(&body).unwrap();
@@ -106,6 +113,7 @@ fn run(
                     json!({"type":"SELECTED_ENDPOINTS","selectedEndpointIds":ids})
                 );
                 assert_eq!(payload["options"]["includeApifoxExtensionProperties"], true);
+                assert_eq!(payload.get("exportFormat").is_none(), alternate);
             } else {
                 assert!(
                     request.starts_with(&format!("GET /api/v1/projects/123/{expected}")),
@@ -507,6 +515,173 @@ fn keeps_same_method_path_across_pages_modules_and_recovers_failed_ids() {
         ("ready", 1, 2)
     );
     assert_eq!(search(&db, "companyId").len(), 1);
+}
+
+#[test]
+fn overlapping_pages_restart_once_and_only_export_the_complete_new_inventory() {
+    let (_dir, db, source) = setup();
+    let one = entry(11, "同名查询");
+    let other = entry(12, "同名查询");
+    let mut absolute = entry(14, "网址查询");
+    absolute["path"] = json!("https://example.invalid/get?filter=a");
+    let result = run(
+        &db,
+        &source,
+        Selection::default(),
+        vec![
+            ("modules", modules()),
+            (
+                "http-apis?page=1&perPage=1000",
+                json!({"data":[one,other],"meta":{"total":3,"page":1,"nextPage":2}}),
+            ),
+            (
+                "http-apis?page=2",
+                json!({"data":[other],"meta":{"total":3,"page":2,"nextPage":null}}),
+            ),
+            (
+                "http-apis?page=1&perPage=3 ",
+                page(json!([other, one, absolute])),
+            ),
+            ("11", api("同名查询", "deptId")),
+            ("12", api("同名查询", "teamId")),
+            ("14", api("网址查询", "siteId")),
+        ],
+    )
+    .unwrap();
+    assert_eq!((result.status.as_str(), result.total), ("ready", 3));
+    assert_eq!(status(&db).duplicates, 2);
+    assert_eq!(search(&db, "deptId")[0].remote_id, "11");
+    assert_eq!(search(&db, "teamId")[0].remote_id, "12");
+    assert_eq!(search(&db, "siteId")[0].path, "/get");
+}
+
+#[test]
+fn persistent_overlap_or_changed_total_keeps_the_last_cache() {
+    let (_dir, db, source) = setup();
+    let one = entry(11, "原接口");
+    run(
+        &db,
+        &source,
+        Selection::default(),
+        vec![
+            ("modules", modules()),
+            ("http-apis", page(json!([one]))),
+            ("11", api("原接口", "retainedKey")),
+        ],
+    )
+    .unwrap();
+    let first = json!({"data":[one],"meta":{"total":2,"nextPage":2}});
+    let second = json!({"data":[one],"meta":{"total":2,"nextPage":null}});
+    for changed in [true, false] {
+        let mut responses = vec![
+            ("modules", modules()),
+            ("http-apis?page=1", first.clone()),
+            ("http-apis?page=2", second.clone()),
+        ];
+        if changed {
+            responses.push(("http-apis?page=1&perPage=2 ", page(json!([one]))));
+        } else {
+            responses.push(("http-apis?page=1&perPage=2 ", first.clone()));
+            responses.push(("http-apis?page=2&perPage=2 ", second.clone()));
+        }
+        let err = run(&db, &source, Selection::default(), responses).unwrap_err();
+        assert!(err.contains(if changed {
+            "发生变化"
+        } else {
+            "跨页重复"
+        }));
+        assert_eq!(search(&db, "retainedKey").len(), 1);
+    }
+}
+
+#[test]
+fn limited_page_size_and_unavailable_export_can_fall_back_without_importing_extra_paths() {
+    let (_dir, db, source) = setup();
+    let inventory = page(json!([entry(11, "目标")]));
+    let result = run(
+        &db,
+        &source,
+        Selection::default(),
+        vec![
+            ("modules", modules()),
+            ("http-apis?page=1&perPage=1000", json!(422)),
+            ("http-apis?page=1&perPage=200 ", inventory.clone()),
+            ("11", json!(404)),
+            ("alternate/11", api("目标", "oldField")),
+        ],
+    )
+    .unwrap();
+    assert_eq!(result.status, "ready");
+    let mut extra = api("目标", "wrongField");
+    extra["data"]["paths"]["/extra"] = json!({"post":{"summary":"越界内容"}});
+    let result = run(
+        &db,
+        &source,
+        Selection::default(),
+        vec![
+            ("modules", modules()),
+            ("http-apis", inventory),
+            ("11", json!(405)),
+            ("alternate/11", extra),
+        ],
+    )
+    .unwrap();
+    assert_eq!(result.status, "stale");
+    assert_eq!(search(&db, "oldField").len(), 1);
+    assert!(search(&db, "wrongField").is_empty());
+}
+
+#[test]
+fn retry_after_partial_export_keeps_unconfirmed_missing_entries() {
+    let (_dir, db, source) = setup();
+    let one = entry(11, "旧接口");
+    run(
+        &db,
+        &source,
+        Selection::default(),
+        vec![
+            ("modules", modules()),
+            ("http-apis", page(json!([one]))),
+            ("11", api("旧接口", "oldKey")),
+        ],
+    )
+    .unwrap();
+    let old_id = search(&db, "oldKey")[0].id.clone();
+    let replacement = page(json!([entry(12, "新接口")]));
+    let failed = run(
+        &db,
+        &source,
+        Selection {
+            confirm_removed: vec![old_id.clone()],
+            ..Default::default()
+        },
+        vec![
+            ("modules", modules()),
+            ("http-apis", replacement.clone()),
+            ("12", json!(503)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(failed.removed, 0);
+    assert_eq!(status(&db).missing[0].id, old_id);
+    let retried = run(
+        &db,
+        &source,
+        Selection {
+            ids: vec!["12".into()],
+            ..Default::default()
+        },
+        vec![
+            ("modules", modules()),
+            ("http-apis", replacement),
+            ("12", api("新接口", "newKey")),
+        ],
+    )
+    .unwrap();
+    assert_eq!((retried.status.as_str(), retried.total), ("partial", 2));
+    assert!(status(&db).failed.is_empty());
+    assert_eq!(status(&db).missing[0].id, old_id);
+    assert_eq!(search(&db, "oldKey").len(), 1);
 }
 
 #[test]

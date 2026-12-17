@@ -77,6 +77,12 @@ const syncingSourceId = ref("");
 const syncingAll = ref(false);
 const message = ref("");
 const error = ref("");
+const syncAttempt = ref(0);
+const retrySyncId = ref("");
+// 只重试当前项目刚失败的普通同步。切换项目、读取失败或确认移除时不复用同步操作。
+watch([selectedSourceId,error], ([id,reason]) => {
+  if (id !== retrySyncId.value || reason) retrySyncId.value="";
+}, {flush:"sync"});
 const query = ref("");
 const projectSwitchOpen = ref(false);
 const projectSwitchRef = ref<HTMLElement|null>(null);
@@ -239,6 +245,7 @@ const moduleOptions = computed(() => {
   }
   return [...labels].sort((a,b)=>a[1].localeCompare(b[1],"zh-CN"));
 });
+const moduleTitle = computed(() => moduleOptions.value.find(([id]) => id === moduleFilter.value)?.[1] || "全部模块");
 const limit = ref(250);
 const matches = ref<ApiEndpointSummary[]>([]);
 const searching = ref(false);
@@ -676,8 +683,15 @@ async function removeSource(item:ApiSource) {
   }
   catch(cause){error.value=String(cause);}finally{loading.value=false;}
 }
+function retryNotice() {
+  const item=activeSource.value;
+  if (item && retrySyncId.value===item.id) return syncOne(item);
+  return load();
+}
 async function syncOne(item:ApiSource,selection?:ApiSyncSelection) {
   if(syncBusy.value) return;
+  syncAttempt.value++;
+  retrySyncId.value="";
   syncingSourceId.value=item.id;error.value="";message.value="";
   try {
     const result=await syncApiSource(item.id,selection);
@@ -685,16 +699,22 @@ async function syncOne(item:ApiSource,selection?:ApiSyncSelection) {
       "，新增 "+result.added+"、更新 "+result.updated+"、移除 "+result.removed+"，本地共 "+result.total+" 个接口。";
     await load();
     if(result.status!=="ready" && item.id===selectedSourceId.value) {
-      if(result.status!=="partial") error.value=result.error || statusText(result.status);
+      if(result.status!=="partial") {
+        error.value=result.error || statusText(result.status);
+        if(!selection) retrySyncId.value=item.id;
+      }
       historyFor();
     }
   } catch(cause) {
     await load();
     error.value = [String(cause), error.value].filter(Boolean).join("；");
+    if(!selection && item.id===selectedSourceId.value) retrySyncId.value=item.id;
   } finally {syncingSourceId.value="";revision.value++;}
 }
 async function syncAll() {
   if(syncBusy.value) return;
+  syncAttempt.value++;
+  retrySyncId.value="";
   syncingAll.value=true;error.value="";message.value="";
   try {
     for (const source of sources.value) {
@@ -809,7 +829,8 @@ onBeforeUnmount(() => { disposed=true; removeAfter(); removeError();  settingsVe
 <template>
   <div class="view api-docs-view">
     <header class="page-header"><div><h1>接口文档中心</h1><p>统一管理和检索 Apifox OpenAPI 文档</p></div><div><RouterLink v-if="!credential.configured" class="button secondary link-button" to="/settings">配置 Apifox 令牌</RouterLink><button class="button secondary" :disabled="syncBusy || !sources.length || !credential.configured" @click="syncAll">{{ syncingAll ? "同步中…" : "同步全部" }}</button><button v-if="activeSource" class="button secondary" @click="openProjectSettings(activeSource)">项目设置</button><button class="button primary" @click="openProjectSettings(null)">＋ 新增 Apifox 项目</button></div></header>
-    <OperationNotice v-model:error="error" v-model:message="message" :retry="load" :busy="loading || syncBusy" />
+    <OperationNotice :key="`${selectedSourceId}:${syncAttempt}`" v-model:error="error" v-model:message="message" :retry="retryNotice"
+      :retry-label="retrySyncId ? '重试同步' : '重试读取'" :busy="loading || syncBusy" />
     <section v-if="!loading && !credential.configured" class="panel api-onboarding"><b>先配置 Apifox API 访问令牌</b><p>令牌只保存在 Windows 凭据库，接口文档缓存才会写入本地 SQLite。</p><RouterLink class="button primary link-button" to="/settings">前往设置</RouterLink></section>
     <div v-if="projectPath" class="api-binding">
       <span :title="projectPath">{{ projectPath }} · {{ linkedSource && linkedSource===selectedSourceId ? "已关联当前文档" : "请选择对应的接口项目" }}</span>
@@ -821,13 +842,15 @@ onBeforeUnmount(() => { disposed=true; removeAfter(); removeError();  settingsVe
         <header><div class="api-endpoint-heading"><div ref="projectSwitchRef" class="api-project-switch" @keydown.esc.stop="projectSwitchOpen=false"><button class="api-project-switch-trigger" type="button" aria-haspopup="listbox" :aria-expanded="projectSwitchOpen" @click="projectSwitchOpen=!projectSwitchOpen"><strong>{{ sourceName(activeSource) }}</strong><span class="api-project-switch-chevron" aria-hidden="true"></span></button><small v-if="activeSource">项目 ID：{{ activeSource.externalProjectId }} · 更新于 {{ formatTime(activeSource.lastSyncedAt) }}</small><div v-if="projectSwitchOpen" class="api-project-switch-menu panel" role="listbox" aria-label="Apifox 项目"><button v-for="item in sources" :key="item.id" type="button" role="option" :aria-selected="item.id===selectedSourceId" :class="{active:item.id===selectedSourceId}" @click="selectSourceById(item.id)"><span><b>{{ sourceName(item) }}</b><small>项目 ID：{{ item.externalProjectId }}</small></span><em>{{ item.endpointCount }} 个接口</em></button><p v-if="!sources.length">尚未添加 Apifox 项目</p></div></div></div><div v-if="activeSource" class="api-source-actions"><button class="button secondary small" :disabled="syncBusy || !credential.configured" @click="syncOne(activeSource)">{{ syncingSourceId===activeSource.id ? "同步中…" : "↻ 同步" }}</button></div></header>
         <div v-if="activeSource?.lastError" class="api-cache-warning"><b>{{ activeSource.syncStatus==='stale' ? '正在使用上次成功缓存' : '同步未完成' }}</b><span>{{ activeSource.lastError }}</span></div>
         <div class="api-filters">
-          <label>⌕<input v-model="query" type="search" placeholder="搜索名称、路径、描述、参数或字段" title="可用空格组合方法、中文名称、路径、Operation ID、参数、请求和响应字段"></label>
-          <div class="api-options">
+          <label><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input v-model="query" type="search" aria-label="搜索接口" placeholder="搜索名称、路径、描述、参数或字段" title="可用空格组合方法、中文名称、路径、Operation ID、参数、请求和响应字段">
+          </label>
+          <div class="api-options" role="group" aria-label="筛选接口">
             <select v-model="method" aria-label="请求方式">
-              <option value="">方式</option>
+              <option value="">全部方式</option>
               <option v-for="verb in ['GET','POST','PUT','DELETE','PATCH','HEAD','OPTIONS','TRACE']" :key="verb">{{ verb }}</option>
             </select>
-            <select v-if="!crossSearch && moduleOptions.length>1" v-model="moduleFilter" aria-label="接口模块">
+            <select v-if="!crossSearch && moduleOptions.length>1" v-model="moduleFilter" aria-label="接口模块" :title="moduleTitle">
               <option value="">全部模块</option>
               <option v-for="[id,label] in moduleOptions" :key="id" :value="id">{{ label }}</option>
             </select>
@@ -836,7 +859,10 @@ onBeforeUnmount(() => { disposed=true; removeAfter(); removeError();  settingsVe
               <option value="recent">最近查看</option><option value="updated">近七天更新</option>
               <option value="changed">仅看变更</option><option value="unread">未读更新</option>
             </select>
-            <button class="text-button" :aria-pressed="allSources" :title="allSources?'搜索范围为所有项目':'搜索范围为当前项目'" @click="allSources=!allSources">{{ allSources ? '✓ 跨项目' : '跨项目' }}</button>
+            <button type="button" class="button small api-cross-search" :aria-pressed="allSources"
+              :title="allSources ? '输入关键词后搜索所有项目' : '当前仅搜索本项目'" @click="allSources=!allSources">
+              跨项目搜索<span aria-hidden="true"></span>
+            </button>
           </div>
           <div class="api-meta">
             <small role="status">{{ searching || loading || detailLoading ? "读取中…" : filtered.length+" 个接口" }}</small>
@@ -900,10 +926,31 @@ onBeforeUnmount(() => { disposed=true; removeAfter(); removeError();  settingsVe
 </template>
 
 <style scoped>
-.api-options,.api-meta,.api-binding,.api-context{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.api-options,.api-meta{justify-content:space-between;margin-top:8px;gap:4px}
-.api-options select{max-width:41%;height:28px;font-size:12px;padding:0 3px;background:var(--surface-2);color:var(--text);border:1px solid var(--line);border-radius:6px}
-.api-options .text-button,.api-meta .text-button,.api-context .text-button{font-size:12px;white-space:nowrap}
+.api-binding,.api-context{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.api-filters label:focus-within{border-color:var(--primary)}
+.api-options{container-type:inline-size;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 8px;margin-top:8px}
+.api-options select,.api-options .api-cross-search{
+  width:100%;min-width:0;height:var(--control-height-small);padding:0 9px;
+  border:1px solid var(--line);border-radius:var(--control-radius);
+  background:var(--surface-2);color:var(--text);font-size:12px;font-weight:400;
+}
+.api-options select{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.api-options .api-cross-search{justify-content:space-between;gap:4px}
+.api-cross-search:nth-child(3){grid-column:1/-1}
+.api-cross-search span{display:flex;align-items:center;flex:none;width:24px;height:14px;padding:2px;border-radius:9px;background:var(--muted)}
+.api-cross-search span::before{content:"";width:10px;height:10px;border-radius:50%;background:var(--surface)}
+.api-cross-search[aria-pressed=true] span{justify-content:flex-end;background:var(--primary)}
+.api-options .api-cross-search[aria-pressed=true]{border-color:var(--primary);background:color-mix(in srgb,var(--primary) 10%,var(--surface))}
+.api-options :is(select,button):hover{border-color:var(--primary)}
+.api-options :is(select,button):focus-visible{outline:2px solid var(--primary);outline-offset:1px}
+@container (max-width:260px){
+  .api-options select,.api-options .api-cross-search{padding-inline:5px}
+  .api-options .api-cross-search{gap:3px}
+  .api-cross-search span{width:20px}
+}
+.api-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px}
+.api-meta small{font-variant-numeric:tabular-nums}
+.api-meta .text-button,.api-context .text-button{font-size:12px;white-space:nowrap}
 .api-context{gap:14px;padding-bottom:12px}
 .api-binding span{min-width:0;flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:13px}
 .api-meta small,.api-context small,.api-tree-copy small{color:var(--muted);font-size:11px}

@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 mod tests;
 
 const CATALOG_VERSION: &str = "2026-05-28";
-const PAGE_SIZE: usize = 200;
+const PAGE_SIZE: u64 = 1000;
+const MAX_RETRY_PAGE_SIZE: u64 = 5000;
 const BATCH: usize = 80;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +38,16 @@ struct Catalog {
 
 fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+// 清单可以填完整网址，OpenAPI 的 paths 只保留路径。仅解析地址，不访问其中的主机。
+fn catalog_path(item: &Value) -> String {
+    let path = text(item.get("path"));
+    if let Ok(url) = Url::parse(&path) {
+        if matches!(url.scheme(), "http" | "https") && url.has_host() {
+            return url.path().to_owned();
+        }
+    }
+    path
 }
 
 fn read_limited(mut response: reqwest::blocking::Response) -> Result<Value, String> {
@@ -135,17 +146,35 @@ impl<'a> Remote<'a> {
         let mut page = 1u64;
         let mut total = None;
         let mut folders = HashMap::new();
-        loop {
+        let mut page_size = PAGE_SIZE;
+        let mut restarted = false;
+        'pages: loop {
             if !pages.insert(page) || pages.len() > 5000 {
                 return Err("接口分页重复或异常，已保留原缓存。".into());
             }
             let result =
-                self.request(&format!("http-apis?page={page}&perPage={PAGE_SIZE}"), None)?;
+                match self.request(&format!("http-apis?page={page}&perPage={page_size}"), None) {
+                    // 兼容仍限制单页数量的服务端。
+                    Err(reason)
+                        if page == 1
+                            && !restarted
+                            && page_size == PAGE_SIZE
+                            && ["HTTP 400", "HTTP 413", "HTTP 422", "32 MB"]
+                                .iter()
+                                .any(|kind| reason.contains(kind)) =>
+                    {
+                        page_size = 200;
+                        pages.clear();
+                        continue;
+                    }
+                    result => result?,
+                };
             let data = array(&result)?;
             let meta = result
                 .get("meta")
                 .or_else(|| result.pointer("/data/meta"))
                 .or_else(|| result.get("pagination"))
+                .or_else(|| result.pointer("/data/pagination"))
                 .or_else(|| result.get("data").filter(|d| d.get("total").is_some()))
                 .unwrap_or(&Value::Null);
             if number(&meta["page"]).is_some_and(|current| current != page) {
@@ -157,6 +186,7 @@ impl<'a> Remote<'a> {
                 }
                 total = Some(n);
             }
+            let mut page_ids = HashSet::new();
             for row in data {
                 let id = number(&row["id"]).ok_or("接口清单缺少 ID。")?;
                 let mut module = number(&row["moduleId"])
@@ -177,13 +207,34 @@ impl<'a> Remote<'a> {
                 if module.is_empty() || module == "0" {
                     module.clone_from(&catalog.default_module);
                 }
+                if !page_ids.insert((module.clone(), id)) {
+                    return Err("清单同一页返回重复 ID，已保留原缓存。".into());
+                }
                 if !seen.insert((module.clone(), id)) {
-                    return Err("清单分页返回重复 ID，已停止替换缓存。".into());
+                    // 跨页顺序可能不稳定。丢弃本轮结果，换一个分页大小从头核对一次，不能直接跳过重复项。
+                    if let Some(expected) = total.filter(|&n| !restarted && n > 0) {
+                        let size = expected.min(MAX_RETRY_PAGE_SIZE);
+                        page_size = if size == page_size {
+                            (size / 2).max(1)
+                        } else {
+                            size
+                        };
+                        restarted = true;
+                        catalog.entries.clear();
+                        seen.clear();
+                        pages.clear();
+                        page = 1;
+                        continue 'pages;
+                    }
+                    return Err(
+                        "接口清单跨页重复，无法确认所有接口均已获取。已保留原缓存，请稍后重试。"
+                            .into(),
+                    );
                 }
                 if !catalog.modules.contains_key(&module) {
                     return Err("接口所属模块不明确，请刷新清单。".into());
                 }
-                let path = text(row.get("path"));
+                let path = catalog_path(row);
                 let method = text(row.get("method")).to_ascii_uppercase();
                 if path.is_empty()
                     || !operation_methods().contains(&method.to_ascii_lowercase().as_str())
@@ -242,7 +293,7 @@ impl<'a> Remote<'a> {
         let item = response.get("data").unwrap_or(&response);
         if number(&item["id"]) != Some(row.id)
             || number(&item["moduleId"]).is_some_and(|v| v.to_string() != row.module)
-            || text(item.get("path")) != row.path
+            || catalog_path(item) != row.path
             || !text(item.get("method")).eq_ignore_ascii_case(&row.method)
         {
             return Ok(String::new());
@@ -288,22 +339,23 @@ impl<'a> Remote<'a> {
             .map_err(|_| "模块编号无效。")?;
         payload["moduleId"] = json!(module_id);
         payload["scope"] = json!({"type":"SELECTED_ENDPOINTS","selectedEndpointIds":batch.iter().map(|row|row.id).collect::<Vec<_>>()});
-        // 清单接口使用默认 JSON 输出。旧版导出接口的格式选项只随兼容请求发送。
-        let mut native = payload.clone();
-        if let Some(body) = native.as_object_mut() {
-            body.remove("exportFormat");
-        }
-        let response = match self.request("export-openapi", Some(&native)) {
-            Ok(doc) => doc,
-            Err(message)
-                if ["HTTP 403", "HTTP 404", "HTTP 405"]
-                    .iter()
-                    .any(|code| message.contains(code)) =>
-            {
-                fetch_openapi(&self.client, self.host, self.project, self.token, &payload)?.0
-            }
-            Err(message) => return Err(message),
-        };
+        // /api/v1 的部分部署会忽略 selectedEndpointIds，整模块导出会合并同路径接口。
+        // 优先使用支持按 ID 筛选的导出入口。仅在该入口不可用时尝试另一入口。
+        let response =
+            match fetch_openapi(&self.client, self.host, self.project, self.token, &payload) {
+                Ok((doc, _)) => doc,
+                Err(message)
+                    if ["HTTP 403", "HTTP 404", "HTTP 405"]
+                        .iter()
+                        .any(|code| message.contains(code)) =>
+                {
+                    if let Some(body) = payload.as_object_mut() {
+                        body.remove("exportFormat");
+                    }
+                    self.request("export-openapi", Some(&payload))?
+                }
+                Err(message) => return Err(message),
+            };
         let doc = response
             .get("data")
             .filter(|v| v.get("paths").is_some())
@@ -311,6 +363,9 @@ impl<'a> Remote<'a> {
         let raw = doc;
         let mut doc = sanitize_openapi_export(raw, "", false);
         let (_, _, mut parsed) = parse_openapi(&doc, self.project)?;
+        if parsed.len() > batch.len() {
+            return Err("导出结果超出指定接口范围。".into());
+        }
         let mut entries = Vec::new();
         for row in batch {
             let index = parsed
@@ -377,9 +432,6 @@ impl<'a> Remote<'a> {
             op["tags"] = json!(item.tags);
             op["summary"] = json!(item.title);
             entries.push(item);
-        }
-        if !parsed.is_empty() {
-            return Err("导出结果超出指定接口范围。".into());
         }
         Ok((entries, doc))
     }
@@ -821,18 +873,24 @@ fn reconcile(
             .map_err(err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
+        let complete = check.failed.is_empty() && check.received == inventory.len();
         let present = rows
             .iter()
             .filter(|(_, remote, _, _, _)| inventory.contains(remote))
             .count();
-        if present != inventory.len() {
+        if complete && present != inventory.len() {
             return Err("本地接口与远端清单数量不符，已保留旧接口。".into());
         }
         for (id, remote, title, method, path) in rows {
             if inventory.contains(&remote) {
                 continue;
             }
-            if confirmed.contains(&id) {
+            // 旧版尚未绑定远端 ID 的副本，可能正对应本次导出失败的接口。
+            if !complete && remote.ends_with(':') {
+                check.note = "部分旧接口尚未核对，请重新完整同步。".into();
+                continue;
+            }
+            if complete && confirmed.contains(&id) {
                 tx.execute("INSERT INTO api_changes(source_id,endpoint_id,title,method,path,kind,changes_json,changed_at) VALUES(?1,?2,?3,?4,?5,'removed','[]',?6)",params![source,id,title,method,path,now]).map_err(err)?;
                 removed += tx
                     .execute(
@@ -1084,7 +1142,8 @@ fn sync_with(
                     }
                 }
             }
-            if full && check.failed.is_empty() && check.received == inventory.len() {
+            // 清单已经完整。即使个别详情失败，也要保留待确认的缺失项，避免单项重试误报成功。
+            if full {
                 delta.removed = reconcile(
                     &db,
                     &source.id,
